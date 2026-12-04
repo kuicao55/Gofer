@@ -117,6 +117,22 @@ pub struct LockArgs {
     pub headless: bool,
 }
 
+/// 把接口层的可选时间范围归一化成 booker 能接受的显式范围。
+///
+/// - `None` / 空串（时间不限）→ `00:00-23:59`，对应注释里的「当天全部场次排行」；
+///   不能省略 `--show-time-range`，否则 `--imax-only` 会被 booker 在 argparse 阶段拒绝；
+/// - 结尾 `-24:00` → `-23:59`（booker 的 `_parse_time_range` 要求 hour <= 23）。
+fn normalize_time_range(range: Option<&str>) -> String {
+    let range = range
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .unwrap_or("00:00-23:59");
+    match range.strip_suffix("-24:00") {
+        Some(prefix) => format!("{prefix}-23:59"),
+        None => range.to_string(),
+    }
+}
+
 fn build_command(a: &LockArgs) -> tokio::process::Command {
     let booker = booker_dir();
     let script = booker_script();
@@ -144,9 +160,10 @@ fn build_command(a: &LockArgs) -> tokio::process::Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(r) = &a.time_range {
-        cmd.arg("--show-time-range").arg(r);
-    }
+    // 锁票只支持场次范围模式：即便调用方传 None（时间不限），也显式传全天范围，
+    // 避免 booker 走无 range 的全局兜底选择器，也保证 `--imax-only` 组合合法。
+    cmd.arg("--show-time-range")
+        .arg(normalize_time_range(a.time_range.as_deref()));
     if a.imax_only {
         cmd.arg("--imax-only");
     }
@@ -489,6 +506,82 @@ mod tests {
             elapsed: Duration::from_secs(0),
         };
         assert_eq!(f.summary(), "[lock] 20:00 pick 失败: caught");
+    }
+
+    fn base_args() -> LockArgs {
+        LockArgs {
+            cinema_id: "38763".into(),
+            movie_id: 1474442,
+            show_date: "2026-12-16".into(),
+            time_range: None,
+            num_seats: 4,
+            imax_only: false,
+            seats: vec![],
+            confirm: true,
+            headless: true,
+        }
+    }
+
+    fn command_args(a: &LockArgs) -> Vec<String> {
+        build_command(a)
+            .as_std()
+            .get_args()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
+        args.windows(2).any(|w| w[0] == flag && w[1] == value)
+    }
+
+    #[test]
+    fn build_command_none_time_range_with_imax_is_valid() {
+        // issue #2：None + imax_only 必须显式带全天 range，否则 booker exit 2。
+        let mut a = base_args();
+        a.imax_only = true;
+        let args = command_args(&a);
+        assert!(
+            has_pair(&args, "--show-time-range", "00:00-23:59"),
+            "{args:?}"
+        );
+        assert!(args.iter().any(|x| x == "--imax-only"), "{args:?}");
+    }
+
+    #[test]
+    fn build_command_none_time_range_always_uses_range_mode() {
+        let args = command_args(&base_args());
+        assert!(
+            has_pair(&args, "--show-time-range", "00:00-23:59"),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn build_command_normalizes_end_of_day() {
+        let mut a = base_args();
+        a.time_range = Some("17:00-24:00".into());
+        let args = command_args(&a);
+        assert!(
+            has_pair(&args, "--show-time-range", "17:00-23:59"),
+            "{args:?}"
+        );
+
+        // 正常范围原样保留。
+        a.time_range = Some("10:00-22:00".into());
+        let args = command_args(&a);
+        assert!(
+            has_pair(&args, "--show-time-range", "10:00-22:00"),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn normalize_time_range_handles_empty_and_whitespace() {
+        assert_eq!(normalize_time_range(None), "00:00-23:59");
+        assert_eq!(normalize_time_range(Some("")), "00:00-23:59");
+        assert_eq!(normalize_time_range(Some("  ")), "00:00-23:59");
+        assert_eq!(normalize_time_range(Some(" 00:00-24:00 ")), "00:00-23:59");
+        assert_eq!(normalize_time_range(Some("09:30-21:00")), "09:30-21:00");
     }
 
     #[test]
