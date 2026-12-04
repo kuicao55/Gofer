@@ -26,7 +26,8 @@ try:
 except Exception:
     pass
 
-from playwright.sync_api import sync_playwright, Page, BrowserContext, Locator
+from playwright.sync_api import (sync_playwright, Page, BrowserContext, Locator,
+                                 TimeoutError as PlaywrightTimeoutError)
 
 # ----------------- 常量 -----------------
 
@@ -392,12 +393,35 @@ def wait_for_login(page: Page, timeout_sec: int = 300):
 
 # ----------------- 主流程 -----------------
 
+def _wait_networkidle(page: Page, timeout: int = 5000) -> bool:
+    """等待 networkidle，但把超时当成「页面可能已可用」而不是致命错误。
+
+    猫眼页面有持续的广告/统计/长连接请求，networkidle 偶发不触发（issue #3）。
+    是否真的可用交给后续的具体 selector / locator 判断，避免一次抖动让整次
+    锁票直接失败。返回是否在超时前进入 networkidle。
+    """
+    try:
+        page.wait_for_load_state("networkidle", timeout=timeout)
+        return True
+    except PlaywrightTimeoutError:
+        print(f"[warn] networkidle {timeout}ms 未触发，页面可能已可用，继续")
+        return False
+
+
 def navigate_to_cinema(page: Page, cinema_id: str):
     """打开影院页。等电影列表加载。"""
     url = f"{MAOYAN_BASE}/cinema/{cinema_id}"
     print(f"[nav] cinema: {url}")
     page.goto(url, wait_until="domcontentloaded")
-    page.wait_for_load_state("networkidle", timeout=15000)
+    _wait_networkidle(page, timeout=5000)
+    # 真实内容信号：影院页的电影列表 / 场次表。networkidle 不是可用性的前置条件，
+    # 但内容 selector 是；15s 内没出现也继续，由 click_movie / click_showtime
+    # 各自的 selector 给出更具体的错误。
+    try:
+        page.wait_for_selector(".movie-list, .show-list, tr", timeout=15000,
+                               state="attached")
+    except PlaywrightTimeoutError:
+        print("[warn] 影院页内容 selector 15s 内未出现，继续（后续步骤会再判断）")
     # 关掉首页/影院页一进就弹的"扫码下载APP"浮窗（modal），否则后面 click_movie
     # 会误匹配 modal 里隐藏的'直接选座购票'链接（not visible → TimeoutError）
     close_app_promo_modal(page)
@@ -615,7 +639,7 @@ def click_movie(page: Page, movie_id: str):
             f"找不到电影 {movie_id} 的入口。"
             f"页面上扫到的 film 链接: {avail}"
             f" 截图 {SCREENSHOT_DIR}/01_cinema.png")
-    page.wait_for_load_state("networkidle", timeout=15000)
+    _wait_networkidle(page, timeout=5000)
     shot(page, "02_movie")
 
 
@@ -719,10 +743,7 @@ def _dump_available_showtimes(page: Page) -> list[dict]:
     (b) 按钮在屏幕外 / opacity:0；(c) modal 把按钮挡了。此版本把它们都点出来。
     """
     # 让任何异步 render 跑完再 dump
-    try:
-        page.wait_for_load_state("networkidle", timeout=5000)
-    except Exception:
-        pass
+    _wait_networkidle(page, timeout=5000)
     time.sleep(0.8)
 
     # 1) dump 整页 HTML，便于本地检查
@@ -1173,14 +1194,22 @@ def _evaluate_session(page: Page, session: dict,
     time_str = session["time"]
     url = session["url"]
     print(f"\n[range-eval] 评估 {time_str} … ({url[:70]})")
-    try:
-        page.goto(url, wait_until="domcontentloaded")
-        page.wait_for_load_state("networkidle", timeout=15000)
-        wait_seat_map(page)  # 内含 close_xseats_notice_modal
-        close_xseats_notice_modal(page)
-    except Exception as e:
+    last_err: Exception | None = None
+    for attempt in range(2):
+        try:
+            page.goto(url, wait_until="domcontentloaded")
+            _wait_networkidle(page, timeout=5000)
+            wait_seat_map(page)  # 内含 close_xseats_notice_modal
+            close_xseats_notice_modal(page)
+            last_err = None
+            break
+        except Exception as e:
+            last_err = e
+            if attempt == 0:
+                print(f"[range-eval] {time_str} 选座页加载失败，重试一次: {e!r}")
+    if last_err is not None:
         return {"time": time_str, "url": url, "price": session.get("price", ""),
-                "reason": f"选座页加载失败: {e!r}"}
+                "reason": f"选座页加载失败: {last_err!r}"}
 
     try:
         # 动态行偏好（复刻 select_seats 开头逻辑）
@@ -1486,7 +1515,7 @@ def click_showtime(page: Page, show_id: str | None, target_time: str | None,
         if url:
             print(f"[nav] 直跳 xseats URL: {url}")
             page.goto(url, wait_until="domcontentloaded")
-            page.wait_for_load_state("networkidle", timeout=15000)
+            _wait_networkidle(page, timeout=5000)
             shot(page, "04_xseats")
             return
 
@@ -1499,7 +1528,7 @@ def click_showtime(page: Page, show_id: str | None, target_time: str | None,
             print(f"[nav] ⚠️ 目标 {target} 没场次，"
                   f"就近跳 xseats URL: {near_url}")
             page.goto(near_url, wait_until="domcontentloaded")
-            page.wait_for_load_state("networkidle", timeout=15000)
+            _wait_networkidle(page, timeout=5000)
             shot(page, "04_xseats")
             return
         # near_info 存在说明有候选但都超容差 → 继续到下面报错路径，会列出可用场次
@@ -1547,7 +1576,7 @@ def click_showtime(page: Page, show_id: str | None, target_time: str | None,
             break
     if clicked:
         # modal 弹出后点"直接选座购票"
-        page.wait_for_load_state("networkidle", timeout=10000)
+        _wait_networkidle(page, timeout=5000)
         time.sleep(1)
         bypass_selectors = [
             "a:has-text('直接选座购票')",
@@ -1561,7 +1590,7 @@ def click_showtime(page: Page, show_id: str | None, target_time: str | None,
                 if el.count() > 0 and el.is_visible(timeout=2000):
                     el.click()
                     print(f"[nav] 绕过 APP 浮窗: {sel}")
-                    page.wait_for_load_state("networkidle", timeout=15000)
+                    _wait_networkidle(page, timeout=5000)
                     shot(page, "04_xseats")
                     return
             except Exception:
@@ -1618,7 +1647,7 @@ def click_showtime(page: Page, show_id: str | None, target_time: str | None,
         )
 
     # 2) 等"扫码下载APP"浮窗出现
-    page.wait_for_load_state("networkidle", timeout=10000)
+    _wait_networkidle(page, timeout=5000)
     time.sleep(1)  # 浮窗动画
     shot(page, "03_popup")
 
@@ -1639,7 +1668,7 @@ def click_showtime(page: Page, show_id: str | None, target_time: str | None,
             break
     if not bypassed:
         print("[!] 没找到'直接选座购票'链接，可能页面已直达 xseats 或弹窗不同")
-    page.wait_for_load_state("networkidle", timeout=15000)
+    _wait_networkidle(page, timeout=5000)
     shot(page, "04_xseats")
 
 
@@ -2100,7 +2129,7 @@ def click_confirm(page: Page):
     # —— click 已发出 = 锁票已触发；收尾步骤（等待/截图）失败不算"没锁上" ——
     # 抛 ConfirmClickedError 让范围模式的"顺延下一名"逻辑停下，防双锁。
     try:
-        page.wait_for_load_state("networkidle", timeout=10000)
+        _wait_networkidle(page, timeout=5000)
         shot(page, "05_locked")
     except Exception as e:
         raise ConfirmClickedError(
@@ -2215,9 +2244,9 @@ def main():
         page = context.pages[0] if context.pages else context.new_page()
 
         try:
-            # 1. 登录态检查 — 等到 networkidle 再判断，避免 JS 还没渲染就检查
+            # 1. 登录态检查 — 登录态用 cookie 判断，先给页面一点渲染时间即可
             page.goto(MAOYAN_BASE, wait_until="domcontentloaded")
-            page.wait_for_load_state("networkidle", timeout=10000)
+            _wait_networkidle(page, timeout=5000)
             if not is_logged_in(page):
                 if args.headless:
                     print("[!] 未登录且无头模式无法扫码。请去掉 --headless 再跑一次。")
@@ -2228,7 +2257,7 @@ def main():
             if args.xseats_url:
                 print(f"[nav] 直接进入选座页: {args.xseats_url}")
                 page.goto(args.xseats_url, wait_until="domcontentloaded")
-                page.wait_for_load_state("networkidle", timeout=15000)
+                _wait_networkidle(page, timeout=5000)
                 shot(page, "02_xseats")
             else:
                 # 2. 导航到目标影院
