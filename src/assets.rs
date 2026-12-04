@@ -41,22 +41,52 @@ const WEB: &[(&str, &[u8])] = &[
 /// Materialise embedded assets and point the resolver functions at them unless
 /// the caller provided explicit overrides.
 pub fn materialize() -> Result<()> {
-    if std::env::var_os("GOFER_SCRIPTS_DIR").is_some()
-        && std::env::var_os("GOFER_WEB_DIR").is_some()
-    {
+    let base = state_runtime_dir();
+    let scripts_overridden = usable_override("GOFER_SCRIPTS_DIR");
+    let web_overridden = usable_override("GOFER_WEB_DIR");
+    if scripts_overridden && web_overridden {
         return Ok(());
     }
 
-    let base = state_runtime_dir();
     let (scripts, web) = materialize_into(&base)?;
-    if std::env::var_os("GOFER_SCRIPTS_DIR").is_none() {
+    if !scripts_overridden {
         std::env::set_var("GOFER_SCRIPTS_DIR", &scripts);
     }
-    if std::env::var_os("GOFER_WEB_DIR").is_none() {
+    if !web_overridden {
         std::env::set_var("GOFER_WEB_DIR", &web);
     }
     tracing::debug!("embedded assets materialized at {}", base.display());
     Ok(())
+}
+
+/// 判断某个 override 是否应该被丢弃：它指向上一个版本的 runtime 目录。
+///
+/// `materialize()` 自己也会把 `GOFER_SCRIPTS_DIR` / `GOFER_WEB_DIR` 写进进程环境；
+/// 自更新后的重启助手用 `nohup` 继承环境，于是新二进制会看到**旧版本**的
+/// `runtime/vX.Y.Z`，误以为是操作者的显式覆盖，从而继续执行旧脚本。只丢弃
+/// 「位于 runtime 树内、但不是当前版本目录」的路径；真正的自定义目录保留。
+fn stale_runtime_override(path: &Path, runtime_root: &Path, current: &Path) -> bool {
+    path.starts_with(runtime_root) && !path.starts_with(current)
+}
+
+fn usable_override(var: &str) -> bool {
+    let Some(value) = std::env::var_os(var) else {
+        return false;
+    };
+    let path = PathBuf::from(value);
+    let current = state_runtime_dir();
+    let runtime_root = current.parent().unwrap_or(&current);
+    if stale_runtime_override(&path, runtime_root, &current) {
+        tracing::warn!(
+            var = %var,
+            path = %path.display(),
+            expected = %current.display(),
+            "忽略上一个版本留下的运行资源路径，改用当前二进制内置资源"
+        );
+        std::env::remove_var(var);
+        return false;
+    }
+    true
 }
 
 /// Write all embedded files under `base/scripts` and `base/web`.
@@ -127,5 +157,39 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o755);
         }
+    }
+
+    #[test]
+    fn drops_runtime_paths_from_previous_versions() {
+        let root = Path::new("/state/gofer/runtime");
+        let current = root.join("v0.6.5");
+        assert!(stale_runtime_override(
+            &root.join("v0.6.4/scripts"),
+            root,
+            &current
+        ));
+        assert!(stale_runtime_override(
+            &root.join("v0.6.4/web"),
+            root,
+            &current
+        ));
+        // runtime 根目录本身也不是当前版本
+        assert!(stale_runtime_override(root, root, &current));
+    }
+
+    #[test]
+    fn keeps_current_version_and_custom_overrides() {
+        let root = Path::new("/state/gofer/runtime");
+        let current = root.join("v0.6.5");
+        assert!(!stale_runtime_override(
+            &current.join("scripts"),
+            root,
+            &current
+        ));
+        assert!(!stale_runtime_override(
+            Path::new("/opt/gofer/scripts"),
+            root,
+            &current
+        ));
     }
 }
