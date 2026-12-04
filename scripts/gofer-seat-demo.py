@@ -223,57 +223,95 @@ def _classify_pick_level(row: str, row_labels: list[str]) -> int:
     return 5                         # 靠前
 
 
-def seat_score(seat: Seat, center_col: float, pref_rank: dict, n_rows: int) -> float:
-    """综合评分 0~1：行偏好排名 × 列距离中心。
+def seat_score(seat: Seat, centers: dict[str, float],
+               pref_rank: dict, n_rows: int) -> float:
+    """综合评分 0~1：行偏好排名 × 列距离**该排**中心。
 
     用乘法而非加法的理由：
     - 加法下，最佳行 + 最差列 ≈ 次佳行 + 最佳列（互相掩盖）
     - 乘法下，两边都得高才得高分；任一边差就显著拉低
     - 这正好满足用户"非常边缘的G肯定比不上正中的I"的判断
+
+    centers 是按排检测的中心列（见 detect_center_cols）；猫眼列号按排独立，
+    所以不能用单一 center_col。
     """
     # 行分数：偏好排名越靠前越高分。rank 0 → 1.0，rank n-1 → 1/n
     rank = pref_rank.get(seat.row, n_rows)  # 未知行排最后
     row_score = 1.0 - (rank / max(n_rows, 1))
 
-    # 列分数：距离中心列越近越高分。中心 → 1.0，边缘 → 0.0
+    # 列分数：距离该排中心列越近越高分。中心 → 1.0，边缘 → 0.0
+    center_col = _center_for(centers, seat.row)
     max_dist = max(center_col - 1, 1)
     col_score = max(0.0, 1.0 - abs(seat.col - center_col) / max_dist)
 
     return row_score * col_score
 
 
-def detect_center_col(page: Page, fallback: float | None = None) -> float:
-    """自动检测中心列：优先用可售座位 col 范围的中点，回退到 .seats-block 的 data-cols。
+def _center_for(centers: dict[str, float], row: str) -> float:
+    """取某一排的中心列；没有该排记录时用全局兜底。"""
+    return centers.get(row, centers.get("*", 18.0))
+
+
+def detect_center_cols(page: Page, fallback: float | None = None) -> dict[str, float]:
+    """自动检测**每一排**的中心列，而不是整张图共用一个中心列。
+
+    猫眼的 data-column-id 是**按排编号**的：同一物理位置在不同排可能是不同的
+    column-id（实测正大乐影城：x=911 处，5~11 排是 col 15.5，2~4 排是 18.5，
+    13 排是 20.5，1 排是 6.5）。所以不存在一个全局的 center_col；用全局
+    (min+max)/2 会让自动选座偏左/偏右好几列。
+
+    这里用每一排的**几何中线**：取该排所有座位槽位（含空位）的物理中点，
+    再找中轴左右最近座位的 column-id，跨过道时取平均。这样不依赖列号方向
+    和列号范围是否对称。
 
     Args:
-      fallback: 用户通过 --center-col 显式指定时优先用这个
+      fallback: 用户通过 --center-col 显式指定时，所有排都用这个值
+
+    Returns:
+      {"8": 15.5, "9": 15.5, ...} + 一个 "*" 键作为未知排的兜底。
     """
     if fallback is not None:
-        return float(fallback)
-    # 方案 1：可售座位 col 范围
-    cols_attr = page.evaluate("""() => {
-        const seats = document.querySelectorAll('.seat.selectable');
-        const cols = [];
-        seats.forEach(s => {
-            const c = parseInt(s.getAttribute('data-column-id') || '0', 10);
-            if (c > 0) cols.push(c);
-        });
-        if (cols.length > 0) {
-            cols.sort((a, b) => a - b);
-            return {min: cols[0], max: cols[cols.length - 1]};
+        return {"*": float(fallback)}
+
+    rows = page.evaluate("""() => {
+        const rows = {};
+        for (const s of document.querySelectorAll('.seat[data-row-id]')) {
+            const row = s.getAttribute('data-row-id');
+            if (!row) continue;
+            const r = s.getBoundingClientRect();
+            // 跳过隐藏的重复座位图（display:none 时盒子为 0），避免把中线算歪。
+            if (r.width <= 0 || r.height <= 0) continue;
+            const col = parseInt(s.getAttribute('data-column-id') || '0', 10);
+            const entry = rows[row] || (rows[row] = {boxes: [], seats: []});
+            entry.boxes.push({l: r.left, r: r.right});
+            if (col > 0) entry.seats.push({col, cx: (r.left + r.right) / 2});
         }
-        return null;
+        const out = {};
+        for (const [row, entry] of Object.entries(rows)) {
+            if (!entry.seats.length || !entry.boxes.length) continue;
+            const minX = Math.min(...entry.boxes.map(b => b.l));
+            const maxX = Math.max(...entry.boxes.map(b => b.r));
+            const midX = (minX + maxX) / 2;
+            let left = null, right = null;
+            for (const s of entry.seats) {
+                if (s.cx <= midX && (!left || s.cx > left.cx)) left = s;
+                if (s.cx >= midX && (!right || s.cx < right.cx)) right = s;
+            }
+            if (left && right && left.col !== right.col) {
+                out[row] = (left.col + right.col) / 2;
+            } else if (left || right) {
+                out[row] = (left || right).col;
+            }
+        }
+        return out;
     }""")
-    if cols_attr:
-        return (cols_attr["min"] + cols_attr["max"]) / 2
-    # 方案 2：.seats-block data-cols
-    data_cols = page.evaluate("""() => {
-        const el = document.querySelector('.seats-block');
-        return el ? parseInt(el.getAttribute('data-cols') || '0', 10) : 0;
-    }""")
-    if data_cols > 0:
-        return (data_cols + 1) / 2
-    return 18.0  # 兜底默认
+    centers = {str(k): float(v) for k, v in (rows or {}).items()
+               if isinstance(v, (int, float))}
+    if not centers:
+        return {"*": 18.0}  # 兜底默认
+    vals = sorted(centers.values())
+    centers["*"] = vals[len(vals) // 2]
+    return centers
 
 
 def collect_seats(page: Page) -> list[Seat]:
@@ -1137,18 +1175,25 @@ def _find_sessions_in_range(page: Page, start_min: int, end_min: int,
 def _best_batch_in_zone(seats: list[Seat], num_seats: int,
                         force_consecutive: bool,
                         row_preference: list[str],
-                        center_col: float,
+                        centers: dict[str, float],
                         trail: list[tuple[int, str, str]] | None = None) -> list[Seat]:
     """最佳位置区域内凑 num_seats 张（连坐/独立）的最优批次。
 
-    区域 = 偏好前 3 排（最佳排+前后次佳排） × 中心列 ±3。
+    区域 = 偏好前 3 排（最佳排+前后次佳排） × **该排**中心列 ±3。
+    列号按排独立编号，所以每一排要用自己的中心列判断，不能共用全局范围。
     该场次能否在区域内凑出可行批次 → 返回非空 list（区内最优，列号物理连续）。
 
     trail: 可选,命中或无解时追加 (3, "区域次佳", info)。
     """
     zone_rows = set(row_preference[:3])
-    lo, hi = int(center_col) - 3, int(center_col) + 3
-    zseats = [s for s in seats if s.row in zone_rows and lo <= s.col <= hi]
+    zseats = []
+    for s in seats:
+        if s.row not in zone_rows:
+            continue
+        center = _center_for(centers, s.row)
+        lo, hi = int(center) - 3, int(center) + 3
+        if lo <= s.col <= hi:
+            zseats.append(s)
     if force_consecutive:
         picks = _select_consecutive(zseats, num_seats, row_preference)
     else:
@@ -1163,28 +1208,33 @@ def _best_batch_in_zone(seats: list[Seat], num_seats: int,
     return picks
 
 
-def _row_midpoint(row_seats: list[Seat]) -> float:
-    """算某一行的"中线位置"（连续 0.5，比如 14.5 意味着 14 和 15 之间是视觉中线）。
+def _row_midpoint(row_seats: list[Seat],
+                  center: float | None = None) -> float:
+    """算某一行的"中线位置"（连续 0.5，比如 15.5 意味着 15 和 16 之间是视觉中线）。
+
+    优先用 detect_center_cols 从 DOM 几何算出的该排中心（含空位/过道，且不受
+    已售座位影响）。没有中心信息时才退回旧算法：该行**可售**座位的 col 范围中点。
 
     不同影院/不同影厅/不同排的"中间"是不一样的（用户 2026-08-28 实测）：
     - F 排（cols 1..28）：中间是 14 和 15 → 中线 14.5
     - G 排（cols 1..32）：中间是 16 和 17 → 中线 16.5
     - H 排（cols 1..36）：中间是 18 和 19 → 中线 18.5
-    老的 `detect_center_col` 是用**全局** cols 算的，G 排被错算成 14, 15，
-    就是因为全局中点（15.5）和 G 排自己的中点（16.5）不一致。
+    全局 cols 中点会把 G 排错算成 14, 15，就是因为全局中点（15.5）和 G 排
+    自己的中点（16.5）不一致。
 
-    算法（2026-08-28）：
-    用**该行**可售座位的几何中点 (min_col + max_col) / 2.0。
-    不考虑 DOM 里的过道 gap — 因为实测猫眼"中间两个座位"是物理相邻的，
-    中线只是视觉线条（DOM 上这两个座位之间没有空缺列）。
+    旧算法（2026-08-28）用该行可售座位的 (min_col + max_col) / 2.0；当边上
+    座位售出时中线会漂移，所以现在只在拿不到几何中心时使用。
     """
+    if center is not None:
+        return float(center)
     if not row_seats:
         return 0.0
     sorted_cols = sorted(s.col for s in row_seats)
     return (sorted_cols[0] + sorted_cols[-1]) / 2.0
 
 
-def _find_middle_block_in_row(row_seats: list[Seat], n_seats: int) -> list[Seat]:
+def _find_middle_block_in_row(row_seats: list[Seat], n_seats: int,
+                              center: float | None = None) -> list[Seat]:
     """找某一行"以该行中线为锚点"的严格中间连续 n_seats 个座位。
 
     用户（2026-08-28）要求语义："中间两个座位"必须是**正中间那一对**，而不是
@@ -1193,6 +1243,7 @@ def _find_middle_block_in_row(row_seats: list[Seat], n_seats: int) -> list[Seat]
     Args:
       row_seats: 该行的所有可售座位（同 row 的 Seat 列表）
       n_seats: 要几张（1-6）
+      center: 该排几何中线（detect_center_cols）；None 时退回可售座位中点
 
     Returns:
       正好是该行正中位置的那 n_seats 个连续 Seat（按 col 升序），
@@ -1209,7 +1260,7 @@ def _find_middle_block_in_row(row_seats: list[Seat], n_seats: int) -> list[Seat]
     if len(row_seats) < n_seats:
         return []
     sorted_seats = sorted(row_seats, key=lambda s: s.col)
-    mid = _row_midpoint(sorted_seats)
+    mid = _row_midpoint(sorted_seats, center)
     # 严格正中窗口的起点（向下取整）
     ideal_start = int(mid - (n_seats - 1) / 2)
     # 从 sorted_seats 中找出 col ∈ [ideal_start, ideal_start + n_seats - 1] 的连续 n 个
@@ -1226,6 +1277,7 @@ def _find_middle_block_in_row(row_seats: list[Seat], n_seats: int) -> list[Seat]
 
 def _select_by_row_middle(seats: list[Seat], n_seats: int,
                           row_preference: list[str],
+                          centers: dict[str, float],
                           row_labels: list[str] | None = None,
                           trail: list[tuple[int, str, str]] | None = None) -> list[Seat]:
     """按行偏好顺序，逐行尝试其"中间块"。
@@ -1238,6 +1290,8 @@ def _select_by_row_middle(seats: list[Seat], n_seats: int,
 
     返回第一个找到的非空块；都找不到返 []。
     行偏好前 3 名 = tier 1+2（见 compute_row_preference），即中间+1、最中间、最中间+1
+
+    centers: detect_center_cols 的按排中心列，用来给每排定位中线。
 
     trail: 可选,每行尝试后追加 (level, label, info)。label="X正中";info="命中 X14-15"或"无正中块"。
 
@@ -1254,7 +1308,8 @@ def _select_by_row_middle(seats: list[Seat], n_seats: int,
 
     for row in row_preference[:3]:
         row_seats = by_row.get(row, [])
-        block = _find_middle_block_in_row(row_seats, n_seats)
+        block = _find_middle_block_in_row(
+            row_seats, n_seats, _center_for(centers, row))
         if trail is not None:
             level = _classify_pick_level(row, row_labels or [])
             label = f"{row}正中"
@@ -1310,19 +1365,19 @@ def _evaluate_session(page: Page, session: dict,
         if not row_preference:
             row_preference = sorted({s.row for s in seats})
 
-        center = detect_center_col(page, center_col)
+        centers = detect_center_cols(page, center_col)
         pref_rank = {r.strip(): i for i, r in enumerate(row_preference)}
         n_rows = len(pref_rank)
         for s in seats:
-            s._score = seat_score(s, center, pref_rank, n_rows)
+            s._score = seat_score(s, centers, pref_rank, n_rows)
 
         if force_consecutive:
             # 与 select_best_seats 同样的优先级：
             # 行偏好前 3 排的中间块 → 最佳区域 → 全局连坐搜索
-            batch = _select_by_row_middle(seats, num_seats, row_preference)
+            batch = _select_by_row_middle(seats, num_seats, row_preference, centers)
             if not batch:
                 batch = _best_batch_in_zone(seats, num_seats, force_consecutive,
-                                            row_preference, center)
+                                            row_preference, centers)
             if not batch:
                 batch = _select_consecutive(seats, num_seats, row_preference)
         else:
@@ -1339,17 +1394,20 @@ def _evaluate_session(page: Page, session: dict,
         picked = [(s.row, s.col) for s in batch]
         print(f"[range-eval] {time_str} → 批次 {picked}  均分 {avg:.3f}")
 
-        # 最佳位置区域硬性条件：偏好前 3 排 × 中心列 ±3，凑 num_seats 张连坐。
+        # 最佳位置区域硬性条件：偏好前 3 排 × 该排中心列 ±3，凑 num_seats 张连坐。
         # 该场次能否在区域内凑出可行批次 → zone_batch 非空（区外最优也算进去）。
-        lo, hi = int(center) - 3, int(center) + 3
         zone_batch = _best_batch_in_zone(seats, num_seats, force_consecutive,
-                                         row_preference, center)
+                                         row_preference, centers)
         zone_picked = [(s.row, s.col) for s in zone_batch]
         zone_avg = (sum(s._score for s in zone_batch) / len(zone_batch)
                     if zone_batch else None)
         if zone_picked:
+            zone_desc = "/".join(
+                f"{r}:列{int(_center_for(centers, r)) - 3}"
+                f"~{int(_center_for(centers, r)) + 3}"
+                for r in row_preference[:3])
             print(f"[range-eval] {time_str} 最佳区域 "
-                  f"(行 {'/'.join(row_preference[:3])} 列{lo}~{hi}) "
+                  f"(行 {'/'.join(row_preference[:3])} {zone_desc}) "
                   f"内最优批次 {zone_picked}  均分 {zone_avg:.3f} ✓")
         return {"time": time_str, "url": url, "price": session.get("price", ""),
                 "batch": picked, "avg_score": avg, "top_score": top,
@@ -1905,7 +1963,7 @@ def select_best_seats(page: Page, n_seats: int, force_consecutive: bool,
       n_seats: 票数（1-6）
       force_consecutive: True=N 个必须相邻；False=各自挑最好（不保证相邻）
       row_preference: 行偏好列表，如 ["G","H","F",...]
-      center_col: 中心列；None 时自动检测
+      center_col: 用户指定的中心列（所有排共用）；None 时按每排几何中心自动检测
 
     Returns: 选中的 Seat 列表（按 row, col 排序）
 
@@ -1913,7 +1971,7 @@ def select_best_seats(page: Page, n_seats: int, force_consecutive: bool,
     1. 最佳排（row_preference[0]）的"中间块"（以该行中线为锚点的连续 n_seats 个）
     2. 第 2 名偏好排的中间块
     3. 第 3 名偏好排的中间块
-    4. 最佳区域（前 3 排 × 全局中心列 ±3）内 _select_consecutive 的最优批次
+    4. 最佳区域（前 3 排 × 各排自己的中心列 ±3）内 _select_consecutive 的最优批次
     5. 全局 _select_consecutive 兜底（按行偏好顺序滑窗找最佳连坐）
 
     非连坐模式：直接按评分取 top N（不在乎是否相邻，各自挑最好）。
@@ -1934,18 +1992,20 @@ def select_best_seats(page: Page, n_seats: int, force_consecutive: bool,
     if n_seats < 1:
         raise ValueError(f"--num-seats 必须 ≥ 1")
 
-    # 2. 中心列（仅用于评分；中间块逻辑按每行自己的中线走，不需要这个 center_col）
-    center = detect_center_col(page, center_col)
+    # 2. 每排中心列（用于评分和区域判断；中间块逻辑也按每排自己的中线走）
+    centers = detect_center_cols(page, center_col)
 
     # 3. 评分（非连坐模式 / 兜底评分用）
     for s in seats:
-        s._score = seat_score(s, center, pref_rank, n_rows)
+        s._score = seat_score(s, centers, pref_rank, n_rows)
 
     # 4. 原始行列表（字母序，用于 _classify_pick_level 计算档位）
     row_labels = detect_row_labels(page)
 
-    print(f"[seat] 可售 {len(seats)} 个 | center_col={center} "
-          f"{'(用户指定)' if center_col is not None else '(自动检测)'} | "
+    center_desc = ", ".join(
+        f"{r}={_center_for(centers, r):g}" for r in row_preference[:3])
+    print(f"[seat] 可售 {len(seats)} 个 | center_col={center_desc} "
+          f"{'(用户指定)' if center_col is not None else '(按排自动检测)'} | "
           f"n={n_seats} | 强制连坐={force_consecutive}")
     print(f"[seat] 行偏好: {row_preference}")
     top5 = sorted(seats, key=lambda s: s._score, reverse=True)[:5]
@@ -1955,7 +2015,8 @@ def select_best_seats(page: Page, n_seats: int, force_consecutive: bool,
     trail: list[tuple[int, str, str]] = []
     if force_consecutive:
         # 5.1 新策略：按行偏好顺序，逐行找"以该行中线为锚点"的连续 n_seats
-        picks = _select_by_row_middle(seats, n_seats, row_preference, row_labels, trail)
+        picks = _select_by_row_middle(seats, n_seats, row_preference, centers,
+                                      row_labels, trail)
         if picks:
             mid_rows = sorted({s.row for s in picks})
             mids = []
@@ -1970,7 +2031,7 @@ def select_best_seats(page: Page, n_seats: int, force_consecutive: bool,
             # 5.2 兜底：最佳区域内 _select_consecutive
             print(f"[seat] 偏好前 3 排均无完整中间块，退回最佳区域策略")
             picks = _best_batch_in_zone(seats, n_seats, force_consecutive,
-                                        row_preference, center, trail)
+                                        row_preference, centers, trail)
             if not picks:
                 # 5.3 兜底兜底：全局 _select_consecutive（按行偏好滑窗）
                 print(f"[seat] 最佳区域也无解，退回全局连坐搜索")
@@ -2022,7 +2083,8 @@ def _select_consecutive(seats: list[Seat], n_seats: int,
     必须校验列号严格连续（window[j+1].col == window[j].col + 1），否则两个座位
     中间隔着已售座位，实际并不挨着（实测坑：锁到两个人不在一起）。
 
-    算法：O(rows × cols) 滑动窗口；窗口得分 = 窗口中心座位的评分。
+    算法：O(rows × cols) 滑动窗口；窗口得分 = 窗口几何中心的评分。偶数张
+    （如 4 座）取中间两座平均分，避免只取第 3 座导致窗口系统性偏一侧。
     选最佳窗口（按行偏好顺序，行越靠前越优先，平分时按窗口中心位置更靠前的窗口胜）。
 
     trail: 可选,winning row 命中时追加 (level, row, info)。winning row 此时必
@@ -2049,8 +2111,15 @@ def _select_consecutive(seats: list[Seat], n_seats: int,
             if any(window[j + 1].col != window[j].col + 1
                    for j in range(n_seats - 1)):
                 continue
-            center = window[n_seats // 2] if n_seats > 1 else window[0]
-            score = center._score
+            if n_seats > 1:
+                mid = n_seats // 2
+                if n_seats % 2 == 0:
+                    # 偶数张：几何中心落在中间两座之间，取两座平均分。
+                    score = (window[mid - 1]._score + window[mid]._score) / 2.0
+                else:
+                    score = window[mid]._score
+            else:
+                score = window[0]._score
             # 平分时：行偏好靠前胜；再次平分：窗口更靠前（i 更小）胜
             if (score > best_score or
                     (score == best_score and row_idx < best_row_idx)):
