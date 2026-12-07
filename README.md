@@ -748,7 +748,13 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kuicao.gofer.plist
 - 始终 `--confirm` 真锁；没有 Gofer 级别的 dry-run。
 - 锁成功后需要在 15 分钟内到猫眼 App 付款。
 - `/health` 只做依赖检查，不会真的锁票。
+- 面板「检测」会运行一次真实预检：登录 cookie、美团身份核验 / 滑块页、影院页 smoke，
+  以及 Python / profile / 目录可写等环境项；结果持久化在锁票卡片下方。未登录或遇到风控时，
+  有 GUI 会话的机器会打开 headed 浏览器等待扫码 / 完成验证（与真实锁票共用 profile 锁）。
+- `GOFER_LOCK_CHECK_INTERVAL_SECS` 可开启后台定时预检（默认 `1800` 秒，最小 `600`；`0` 关闭）。
+  定时检查默认 headless，仅在状态从正常变为异常（及恢复）时发一条 Discord 通知。
 - 结果码：`Ok`、`ShowGone`、`Error`、`Timeout`、`Unknown`。
+- 风控 / 身份核验页会被明确识别，不再误报为「没有可选场次」。
 - `callback_url` 是 best-effort，不保证送达；以面板/SQLite 状态为准。
 - 可选 Discord webhook 通知（预检项里配置）；成功/失败都会发送，best-effort，不影响锁票结果。
 
@@ -766,8 +772,10 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kuicao.gofer.plist
 访问 <http://127.0.0.1:8790>，首次会跳转 `/setup` 创建管理员密码。
 
 - **Overview**：三项能力、每张能力卡片底部的内存小卡（含 5 分钟 sparkline）、24h 请求量/成功率、队列、最近请求。
-  每张能力卡片下方有对应入口：微信 / 小红书卡片 → 测试页面；自动锁票卡片 → 锁票演示。
+  每张能力卡片下方有对应入口：微信 / 小红书卡片 → 测试页面；自动锁票卡片 → 锁票演示 / 检测。
   自动锁票预检项里包含 Discord 通知：未配置为红色，已配置为绿色，点“配置 / 修改”打开设置。
+  能力卡片上的失败提示只反映**最近一次**请求；之后成功会自动消失，也可点 × 忽略
+  （新失败会再次出现，超过 `GOFER_UI_LAST_ERROR_TTL_HOURS` 的旧失败默认不再显示）。
 - **Requests**：完整请求历史（最多 200 条），含 request_id、耗时、来源、结果/错误。
 - **Settings**：查看 / 生成 / 轮转 API token，复制“地址 + token”，以及复制 iGlance 绑定信息
   （名称、启动命令、token）。
@@ -1037,6 +1045,8 @@ Gofer token: 与 Gofer 的 GOFER_TOKEN 一致
 | `GOFER_COOKIE_SECURE` | TLS 反向代理时给会话 cookie 加 `Secure` | `false` |
 | `GOFER_DRY_RUN` | 仅通知 dry-run | `false` |
 | `GOFER_LOCK_HEADLESS` | booker 默认 headless | `true` |
+| `GOFER_LOCK_CHECK_INTERVAL_SECS` | 后台锁票预检间隔（秒，最小 600；`0` 关闭） | `1800` |
+| `GOFER_UI_LAST_ERROR_TTL_HOURS` | 面板失败提示保留时长（小时） | `24` |
 | `GOFER_RETENTION_DAYS` | 请求历史保留天数 | `30` |
 | `GOFER_SCRIPTS_DIR` | 可选；覆盖内置脚本目录（release 默认用内置） | 内置 / 源码 `<repo>/scripts` |
 | `GOFER_WEB_DIR` | 可选；覆盖内置面板静态资源目录 | 内置 / 源码 `<repo>/web` |

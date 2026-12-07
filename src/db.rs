@@ -257,11 +257,44 @@ impl Db {
     ) -> Result<Option<RequestRow>> {
         let sql = format!(
             "{SELECT_REQUEST} WHERE capability = ? AND status = ? \
-             ORDER BY received_at DESC, id DESC LIMIT 1"
+             ORDER BY received_at DESC, rowid DESC LIMIT 1"
         );
         Ok(sqlx::query_as::<_, RequestRow>(&sql)
             .bind(capability)
             .bind(if ok { "ok" } else { "failed" })
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// Latest terminal (`ok` / `failed`) request for a capability.
+    ///
+    /// Unlike [`Self::last_for_capability`], this compares the latest success
+    /// and the latest failure and returns whichever happened last. The panel
+    /// uses it to decide whether a capability is *currently* failing: a stale
+    /// historical failure must not linger after a later success.
+    pub async fn last_outcome_for_capability(
+        &self,
+        capability: &str,
+    ) -> Result<Option<RequestRow>> {
+        let sql = format!(
+            "{SELECT_REQUEST} WHERE capability = ? AND status IN ('ok', 'failed') \
+             ORDER BY received_at DESC, rowid DESC LIMIT 1"
+        );
+        Ok(sqlx::query_as::<_, RequestRow>(&sql)
+            .bind(capability)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// Latest request for a capability regardless of status. Used to recover
+    /// the most recent cinema/movie when running a lock preflight smoke test.
+    pub async fn latest_for_capability(&self, capability: &str) -> Result<Option<RequestRow>> {
+        let sql = format!(
+            "{SELECT_REQUEST} WHERE capability = ? \
+             ORDER BY received_at DESC, rowid DESC LIMIT 1"
+        );
+        Ok(sqlx::query_as::<_, RequestRow>(&sql)
+            .bind(capability)
             .fetch_optional(&self.pool)
             .await?)
     }
@@ -430,6 +463,56 @@ mod tests {
         let row = db.get("g_2").await.unwrap().unwrap();
         assert_eq!(row.status, "failed");
         assert_eq!(row.error.as_deref(), Some("booker 不存在"));
+    }
+
+    #[tokio::test]
+    async fn last_outcome_ignores_stale_failure_after_success() {
+        let db = Db::connect_memory().await.unwrap();
+        db.insert_queued("g_fail", "lock", "api", "", "", &json!({}))
+            .await
+            .unwrap();
+        db.finish("g_fail", false, 9, "booker 风控", None, Some("身份核验"))
+            .await
+            .unwrap();
+        let latest = db
+            .last_outcome_for_capability("lock")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.id, "g_fail");
+        assert_eq!(latest.status, "failed");
+
+        db.insert_queued("g_ok", "lock", "api", "", "", &json!({}))
+            .await
+            .unwrap();
+        db.finish("g_ok", true, 5, "锁票成功", None, None)
+            .await
+            .unwrap();
+        let latest = db
+            .last_outcome_for_capability("lock")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.id, "g_ok");
+        assert_eq!(latest.status, "ok");
+        assert!(latest.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn latest_for_capability_keeps_running_rows() {
+        let db = Db::connect_memory().await.unwrap();
+        db.insert_queued("g_run", "lock", "api", "", "", &json!({}))
+            .await
+            .unwrap();
+        db.mark_running("g_run").await.unwrap();
+        let latest = db.latest_for_capability("lock").await.unwrap().unwrap();
+        assert_eq!(latest.id, "g_run");
+        assert_eq!(latest.status, "running");
+        assert!(db
+            .last_outcome_for_capability("lock")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
