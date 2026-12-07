@@ -136,43 +136,13 @@
           <form method="post" action="/actions/lock/preflight">
             <button class="btn ghost small" type="submit" title="检查登录态、风控页和运行环境">检测</button>
           </form>
-          {% endif %}
-        </div>
-
-        {% if cap.id == "lock" %}
-        <div class="preflight-block">
-          <div class="preflight-head">
-            <span class="preflight-title">锁票预检</span>
-            {% if lock_preflight.available %}
-            <span class="preflight-state {% if lock_preflight.ok %}ok{% else %}bad{% endif %}">
-              {% if lock_preflight.ok %}通过{% else %}异常{% endif %}
-              · {{ lock_preflight.ok_count }}/{{ lock_preflight.total }}
-              · {{ lock_preflight.checked_at }}
-            </span>
-            {% endif %}
-          </div>
-          {% if lock_preflight.available %}
-          {% if !lock_preflight.ok %}
-          <div class="alert-strip">锁票预检异常：{{ lock_preflight.ok_count }}/{{ lock_preflight.total }} 项通过，详见下方逐项结果。</div>
-          {% endif %}
-          <div class="preflight-checks">
-            {% for c in lock_preflight.checks %}
-            <div class="health-row">
-              <span class="health-key"><span class="status-dot {% if c.ok %}ok{% else %}bad{% endif %}"></span>{{ c.label }}</span>
-              <span class="health-val mono">{{ c.detail }}</span>
-            </div>
-            {% endfor %}
-          </div>
           {% if lock_preflight.needs_login %}
-          <form method="post" action="/actions/lock/preflight/login" style="margin-top:10px">
-            <button class="btn ghost small" type="submit">打开登录页</button>
+          <form method="post" action="/actions/lock/preflight/login">
+            <button class="btn ghost small" type="submit" title="打开 headed 浏览器扫码登录">打开登录页</button>
           </form>
           {% endif %}
-          {% else %}
-          <div class="preflight-empty">还没有检测结果。点「检测」运行一次。</div>
           {% endif %}
         </div>
-        {% endif %}
 
         <div class="cap-memory {% if !cap.memory.running %}quiet{% endif %}"
              style="--spark-color: {{ cap.memory.color }};">

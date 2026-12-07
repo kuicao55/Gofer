@@ -1472,6 +1472,10 @@ async fn build_dashboard(
             lock_q,
         ),
     ];
+    let lock_preflight = lock_preflight::load(st)
+        .await
+        .map(|o| PreflightView::from(&o))
+        .unwrap_or_default();
     let mut caps = Vec::with_capacity(cap_defs.len());
     for (id, label, subtitle, ready, ids, queue) in cap_defs {
         let stat = stat_map.get(id).cloned().unwrap_or_default();
@@ -1486,13 +1490,34 @@ async fn build_dashboard(
             })
             .collect();
         if id == "lock" {
-            let webhook_on = !lock_webhook.trim().is_empty();
-            check_views.push(CheckView {
-                label: "Discord 通知".into(),
-                ok: webhook_on,
-                detail: if webhook_on { "已配置" } else { "未配置" }.into(),
-                action: if webhook_on { "修改" } else { "配置" }.into(),
-            });
+            if lock_preflight.available {
+                // Preflight is the real check: merge its per-item results into
+                // this card's existing check list instead of rendering a
+                // second list below the card.
+                check_views = vec![CheckView {
+                    label: "锁票预检".into(),
+                    ok: lock_preflight.ok,
+                    detail: format!(
+                        "{}/{} 项通过 · {}",
+                        lock_preflight.ok_count, lock_preflight.total, lock_preflight.checked_at
+                    ),
+                    action: String::new(),
+                }];
+                check_views.extend(lock_preflight.checks.iter().map(|c| CheckView {
+                    label: c.label.clone(),
+                    ok: c.ok,
+                    detail: c.detail.clone(),
+                    action: String::new(),
+                }));
+            } else {
+                let webhook_on = !lock_webhook.trim().is_empty();
+                check_views.push(CheckView {
+                    label: "Discord 通知".into(),
+                    ok: webhook_on,
+                    detail: if webhook_on { "已配置" } else { "未配置" }.into(),
+                    action: if webhook_on { "修改" } else { "配置" }.into(),
+                });
+            }
         }
         let checks_ok = check_views.iter().filter(|c| c.ok).count();
         let checks_total = check_views.len();
@@ -1567,10 +1592,6 @@ async fn build_dashboard(
     };
     let caps_ready = caps.iter().filter(|c| c.ready).count();
     let caps_total = caps.len();
-    let lock_preflight = lock_preflight::load(st)
-        .await
-        .map(|o| PreflightView::from(&o))
-        .unwrap_or_default();
 
     Ok(DashboardTemplate {
         version: server::VERSION.to_string(),

@@ -712,24 +712,6 @@ dialog p { color: var(--muted); font-size: 13px; margin: 0 0 16px; }
 /* ---------- capability actions ---------- */
 .cap-actions { display: flex; gap: 8px; margin-top: 12px; margin-bottom: 12px; align-items: center; }
 
-/* ---------- lock preflight ---------- */
-.preflight-block {
-  margin: 4px 0 14px; padding: 10px 12px;
-  border: 1px solid var(--surface-2); border-radius: var(--radius-sm);
-  background: var(--surface-3);
-}
-.preflight-head {
-  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
-  font-size: 12px;
-}
-.preflight-title { font-weight: 600; }
-.preflight-state { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
-.preflight-state.ok { color: var(--ok); }
-.preflight-state.bad { color: var(--bad); }
-.preflight-checks { margin-top: 6px; }
-.preflight-checks .health-row { font-size: 11.5px; padding: 6px 0; }
-.preflight-checks .health-val { font-size: 10.5px; text-align: right; max-width: 62%; overflow-wrap: anywhere; }
-.preflight-empty { margin-top: 6px; color: var(--muted); font-size: 11.5px; }
 
 /* ---------- inline precheck actions ---------- */
 .check-action {
