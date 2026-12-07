@@ -16,6 +16,7 @@ pub mod db;
 pub mod demo;
 pub mod discord;
 pub mod lock;
+pub mod lock_preflight;
 pub mod maoyan;
 pub mod notify;
 pub mod server;

@@ -39,7 +39,7 @@
         <span>内容 / 结果</span>
       </div>
       {% for r in requests %}
-      <div class="req-row">
+      <div class="req-row" id="{{ r.id }}">
         <div class="req-time">{{ r.time }}<div class="req-id">{{ r.id }}</div></div>
         <div class="req-cap"><span class="cap-dot {{ r.capability_class }}"></span>{{ r.capability }}</div>
         <div class="req-status"><span class="badge {{ r.status_class }}">{{ r.status_text }}</span></div>

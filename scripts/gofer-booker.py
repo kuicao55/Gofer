@@ -33,6 +33,8 @@ from playwright.sync_api import (sync_playwright, Page, BrowserContext, Locator,
 
 USER_DATA_DIR = Path.home() / ".maoyan-booker-profile"
 SCREENSHOT_DIR = Path(__file__).parent / "screenshots"
+# 诊断文件目录：跟随脚本所在 runtime 目录，避免写死某个用户路径。
+CACHE_DIR = Path(__file__).resolve().parent / ".cache"
 MAOYAN_BASE = "https://www.maoyan.com"
 MAOYAN_FILMS = f"{MAOYAN_BASE}/films"
 
@@ -363,6 +365,78 @@ def is_logged_in(page: Page) -> bool:
     return False
 
 
+# 美团风控 / 身份核验页特征。cookie 仍存在，但页面已被拦截，继续走只会
+# 扫到 0 行场次并误报「没有可选场次」。
+CHALLENGE_MARKERS = [
+    "身份核验",
+    "请拖动下方滑块完成拼图",
+    "拖动滑块",
+    "安全验证",
+    "访问验证",
+    "人机验证",
+    "异常访问",
+    "访问过于频繁",
+    "验证码",
+]
+CHALLENGE_SELECTORS = [
+    "#nc_1_wrapper",
+    ".nc-container",
+    ".nc_wrapper",
+    "[id*='captcha']",
+    "[class*='captcha']",
+    "[class*='yidun']",
+]
+
+
+def detect_challenge(page: Page):
+    """检测当前页是否为美团风控 / 身份核验页。
+
+    命中返回可读的标记，未命中返回 None。同时检查可见文本和常见验证容器，
+    避免只认标题/文案被改版绕过。
+    """
+    title = ""
+    try:
+        title = page.title()
+    except Exception:
+        pass
+    hay = title
+    try:
+        hay = f"{title}\n{page.locator('body').inner_text(timeout=2000)}"
+    except Exception:
+        pass
+    for marker in CHALLENGE_MARKERS:
+        if marker in hay:
+            return marker
+    for sel in CHALLENGE_SELECTORS:
+        try:
+            if page.locator(sel).count() > 0:
+                return f"选择器 {sel}"
+        except Exception:
+            pass
+    return None
+
+
+def wait_for_challenge_clear(page: Page, timeout_sec: int = 300) -> bool:
+    """headed 模式下等待用户手动完成滑块 / 身份核验。"""
+    deadline = time.time() + timeout_sec
+    last_print = 0.0
+    while time.time() < deadline:
+        if detect_challenge(page) is None:
+            return True
+        now = time.time()
+        if now - last_print > 5:
+            print(f"[wait-challenge] 等待手动完成验证…剩 {int(deadline - now)}s")
+            last_print = now
+        time.sleep(1.5)
+    return False
+
+
+def _preflight_line(key: str, label: str, ok: bool, detail: str):
+    """机器可读的逐项结果，Gofer 解析 `[preflight]` 前缀渲染面板。"""
+    detail = " ".join((detail or "").split())
+    print(f"[preflight] {'pass' if ok else 'fail'} | {key} | {label} | {detail}")
+
+
 def wait_for_login(page: Page, timeout_sec: int = 300):
     """提示用户在 headed 浏览器中扫码，自动轮询登录态直到成功。
 
@@ -389,6 +463,109 @@ def wait_for_login(page: Page, timeout_sec: int = 300):
             return
         time.sleep(1.5)
     raise RuntimeError(f"{timeout_sec}s 内未检测到登录，请重跑脚本（cookie 已持久化，下次不会再问）")
+
+
+# ----------------- 预检 -----------------
+
+def run_preflight(page: Page, args) -> bool:
+    """逐项检查锁票真正的前置条件：登录态、风控页、影院页 smoke test。
+
+    结果以 `[preflight] pass|fail | key | label | detail` 输出，Gofer 解析后
+    持久化到面板。headed 模式下遇到未登录 / 风控页会等待用户手动处理。
+    """
+    results: list[bool] = []
+
+    def record(key: str, label: str, ok: bool, detail: str):
+        results.append(ok)
+        _preflight_line(key, label, ok, detail)
+
+    def back_to_home():
+        page.goto(MAOYAN_BASE, wait_until="domcontentloaded")
+        _wait_networkidle(page, timeout=5000)
+
+    # 1) 猫眼首页可用性
+    try:
+        back_to_home()
+        shot(page, "00_preflight_home")
+        record("home", "猫眼首页", True, "已加载")
+    except Exception as e:
+        record("home", "猫眼首页", False, f"打开失败: {type(e).__name__}: {e}")
+
+    # 2) 风控 / 身份核验页
+    challenge = detect_challenge(page)
+    if challenge and not args.headless:
+        print(f"[preflight] 检测到风控页（{challenge}），请在浏览器中完成滑块/身份核验…")
+        wait_for_challenge_clear(page, args.login_timeout)
+        try:
+            back_to_home()
+        except Exception:
+            pass
+        challenge = detect_challenge(page)
+    record(
+        "challenge",
+        "风控页检测",
+        challenge is None,
+        "未触发风控" if challenge is None else f"命中：{challenge}",
+    )
+
+    # 3) 登录态（cookie 存在 + 实际页面不是登录页）
+    logged = is_logged_in(page)
+    if not logged:
+        if args.headless:
+            record("login", "登录态", False, "cookie 缺失或已过期（headless 无法扫码）")
+        else:
+            print("[preflight] 未登录，请在弹出的浏览器中扫码登录…")
+            try:
+                wait_for_login(page, timeout_sec=args.login_timeout)
+                try:
+                    back_to_home()
+                except Exception:
+                    pass
+                logged = is_logged_in(page)
+                challenge = detect_challenge(page)
+                ok = logged and challenge is None
+                detail = (
+                    "已登录"
+                    if ok
+                    else ("登录后被风控拦截" if challenge else "未检测到登录态")
+                )
+                record("login", "登录态", ok, detail)
+            except Exception as e:
+                record("login", "登录态", False, f"{type(e).__name__}: {e}")
+    else:
+        record("login", "登录态", True, "cookie 有效")
+
+    # 4) 影院页 smoke test（可选；定时检查会降低频率）
+    if args.cinema_id:
+        try:
+            navigate_to_cinema(page, args.cinema_id)
+            ch = detect_challenge(page)
+            if ch:
+                record("cinema", "影院页 smoke", False, f"风控命中：{ch}")
+            else:
+                rows = page.locator(".show-list tr, .show-list li, table tr").count()
+                record(
+                    "cinema",
+                    "影院页 smoke",
+                    rows > 0,
+                    f"扫到 {rows} 行场次" if rows > 0 else "未扫到场次",
+                )
+        except Exception as e:
+            record(
+                "cinema",
+                "影院页 smoke",
+                False,
+                f"{type(e).__name__}: {e}",
+            )
+    else:
+        record("cinema", "影院页 smoke", True, "未提供测试影院，已跳过")
+
+    ok = all(results)
+    print(
+        f"[preflight] summary | {'ok' if ok else 'fail'} | "
+        f"{sum(results)}/{len(results)} checks passed"
+    )
+    return ok
 
 
 # ----------------- 主流程 -----------------
@@ -748,11 +925,9 @@ def _dump_available_showtimes(page: Page) -> list[dict]:
 
     # 1) dump 整页 HTML，便于本地检查
     try:
-        Path("/Users/kuicao/Applications/maoyan-booker/.cache").mkdir(
-            parents=True, exist_ok=True
-        )
-        html_path = "/Users/kuicao/Applications/maoyan-booker/.cache/page.html"
-        Path(html_path).write_text(page.content(), encoding="utf-8")
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        html_path = CACHE_DIR / "page.html"
+        html_path.write_text(page.content(), encoding="utf-8")
         print(f"[dump] 页面 HTML 已存到 {html_path}")
     except Exception as e:
         print(f"[dump] 存 HTML 失败: {e}")
@@ -1379,7 +1554,7 @@ def run_range_mode(page: Page, args):
         raise RuntimeError(
             f"时间范围 {args.show_time_range}（{date_norm}）内没有可选场次。\n"
             f"页面上扫到的场次:\n{avail_str}\n"
-            f"HTML: /Users/kuicao/Applications/maoyan-booker/.cache/page.html")
+            f"HTML: {CACHE_DIR}/page.html")
     for s in sessions:
         print(f"    ✓ {s['time']}"
               + (f" {s.get('hall', '')}" if s.get('hall') else "")
@@ -1643,7 +1818,7 @@ def click_showtime(page: Page, show_id: str | None, target_time: str | None,
             f"找不到场次 time={target_time!r} date={target_date!r} "
             f"movie_id={movie_id!r}。\n{avail_str}\n"
             f"截图: {SCREENSHOT_DIR}/99_showtime_not_found.png\n"
-            f"HTML: /Users/kuicao/Applications/maoyan-booker/.cache/page.html"
+            f"HTML: {CACHE_DIR}/page.html"
         )
 
     # 2) 等"扫码下载APP"浮窗出现
@@ -2166,7 +2341,11 @@ def main():
         """,
     )
     p.add_argument("--headless", action="store_true", help="无头模式（首次登录必须 headed）")
-    p.add_argument("--cinema-id", required=True, help="影院 ID（来自 URL /films/cinema/{id}）")
+    p.add_argument("--preflight", action="store_true",
+                   help="只做锁票预检（登录态 / 风控页 / 影院页 smoke），不选座、不锁票")
+    p.add_argument("--login-timeout", type=int, default=300,
+                   help="预检或登录时等待扫码 / 滑块验证的秒数（默认 300）")
+    p.add_argument("--cinema-id", help="影院 ID（来自 URL /films/cinema/{id}）；预检模式可省略")
     p.add_argument("--movie-id", help="电影 ID")
     p.add_argument("--show-id", help="场次 ID（如果知道）")
     p.add_argument("--show-time", help="场次时间字符串，如 '19:30'，用于匹配按钮（与 --show-time-range 互斥）")
@@ -2225,6 +2404,8 @@ def main():
         p.error("--show-time-range 与 --xseats-url 互斥，只能二选一")
     if args.imax_only and not args.show_time_range:
         p.error("--imax-only 只对时间范围模式（--show-time-range）生效")
+    if not args.preflight and not args.cinema_id:
+        p.error("--cinema-id 为必填（预检模式可省略）")
 
     SCREENSHOT_DIR.mkdir(exist_ok=True)
     print(f"[cfg] user_data_dir = {args.user_data_dir}")
@@ -2244,6 +2425,11 @@ def main():
         page = context.pages[0] if context.pages else context.new_page()
 
         try:
+            # 0. 预检模式：只检查前置条件，不选座
+            if args.preflight:
+                ok = run_preflight(page, args)
+                sys.exit(0 if ok else 1)
+
             # 1. 登录态检查 — 登录态用 cookie 判断，先给页面一点渲染时间即可
             page.goto(MAOYAN_BASE, wait_until="domcontentloaded")
             _wait_networkidle(page, timeout=5000)
@@ -2252,6 +2438,22 @@ def main():
                     print("[!] 未登录且无头模式无法扫码。请去掉 --headless 再跑一次。")
                     sys.exit(2)
                 wait_for_login(page)
+
+            # 1.1 风控 / 身份核验页：cookie 仍在但页面已被拦截，继续走会误报「0 场」。
+            challenge = detect_challenge(page)
+            if challenge:
+                print(f"[!] 检测到美团风控 / 身份核验页：{challenge}")
+                if args.headless:
+                    print("[!] 无头模式无法完成滑块验证。请改为 headed 或先在面板点「检测」。")
+                    print("[ERROR] 流程异常: 检测到美团风控 / 身份核验页（headless 无法验证）")
+                    sys.exit(3)
+                print("[!] 请在浏览器中完成滑块 / 身份核验…")
+                if not wait_for_challenge_clear(page, 300):
+                    print("[!] 风控验证未通过，退出。")
+                    print("[ERROR] 流程异常: 美团风控 / 身份核验验证未通过")
+                    sys.exit(3)
+                page.goto(MAOYAN_BASE, wait_until="domcontentloaded")
+                _wait_networkidle(page, timeout=5000)
 
             # 1.5 直接 xseats 路径：跳过场次列表点击
             if args.xseats_url:
@@ -2336,23 +2538,27 @@ def main():
             print(f"\n  当前状态截图: {SCREENSHOT_DIR}/99_error.png")
             print("  截图里能看到 DOM 结构 / selector 是否对得上。")
         finally:
-            # 保持浏览器打开，方便用户继续在浏览器里手动操作（看截图/试选座）
-            # 外层 sync_playwright() 退出时会关浏览器，所以这里阻塞住等用户决定
-            print()
-            print("=" * 60)
-            print(f"  流程结束。浏览器保持打开。")
-            print(f"  截图在: {SCREENSHOT_DIR}/")
-            print(f"  在浏览器里手动操作完后回到这里按 回车 关闭浏览器。")
-            print(f"  或按 Ctrl+C 强制退出。")
-            print("=" * 60)
-            try:
-                input(">>> 按回车关闭浏览器: ")
-            except EOFError:
-                # stdin 不可用（pipe / Claude Code / ticket-tracker 锁票驱动等）：
-                # 选好的座位结果已经由 stdout marker（`[seat] 手动选中:` / `[seat] 选中:`）
-                # 实时 flush 出去了，外部立刻出通知，无需再留浏览器，直接收尾。
-                pass
-            context.close()
+            if args.preflight:
+                # 预检是自动化调用：立即关闭浏览器，不等待回车。
+                context.close()
+            else:
+                # 保持浏览器打开，方便用户继续在浏览器里手动操作（看截图/试选座）
+                # 外层 sync_playwright() 退出时会关浏览器，所以这里阻塞住等用户决定
+                print()
+                print("=" * 60)
+                print(f"  流程结束。浏览器保持打开。")
+                print(f"  截图在: {SCREENSHOT_DIR}/")
+                print(f"  在浏览器里手动操作完后回到这里按 回车 关闭浏览器。")
+                print(f"  或按 Ctrl+C 强制退出。")
+                print("=" * 60)
+                try:
+                    input(">>> 按回车关闭浏览器: ")
+                except EOFError:
+                    # stdin 不可用（pipe / Claude Code / ticket-tracker 锁票驱动等）：
+                    # 选好的座位结果已经由 stdout marker（`[seat] 手动选中:` / `[seat] 选中:`）
+                    # 实时 flush 出去了，外部立刻出通知，无需再留浏览器，直接收尾。
+                    pass
+                context.close()
 
 
 if __name__ == "__main__":

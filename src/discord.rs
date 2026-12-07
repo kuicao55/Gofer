@@ -88,6 +88,53 @@ pub fn build_lock_payload(n: &LockNotice<'_>) -> Value {
     })
 }
 
+pub struct PreflightNotice<'a> {
+    pub ok: bool,
+    pub checked_at: &'a str,
+    /// `(label, detail)` for failing checks. Never contains cookies/tokens.
+    pub failures: &'a [(String, String)],
+}
+
+pub fn build_preflight_payload(n: &PreflightNotice<'_>) -> Value {
+    let (title, color) = if n.ok {
+        ("锁票预检恢复", 0x3f6b4f)
+    } else {
+        ("锁票预检异常", 0xa64535)
+    };
+    let description = if n.ok {
+        "自动锁票前置条件已恢复通过。".to_string()
+    } else {
+        let lines: Vec<String> = n
+            .failures
+            .iter()
+            .map(|(label, detail)| format!("• {label}：{detail}"))
+            .collect();
+        truncate(&lines.join("\n"), 1800)
+    };
+    json!({
+        "username": "Gofer",
+        "allowed_mentions": {"parse": []},
+        "embeds": [{
+            "title": title,
+            "description": description,
+            "color": color,
+            "fields": [
+                {"name": "结果", "value": if n.ok { "恢复正常" } else { "需要处理" }, "inline": true},
+                {"name": "检测时间", "value": n.checked_at, "inline": true}
+            ],
+            "timestamp": chrono::Utc::now().to_rfc3339()
+        }]
+    })
+}
+
+pub async fn send_preflight(
+    client: &reqwest::Client,
+    webhook: &str,
+    notice: &PreflightNotice<'_>,
+) -> Result<()> {
+    send(client, webhook, build_preflight_payload(notice)).await
+}
+
 pub fn build_test_payload() -> Value {
     json!({
         "username": "Gofer",
@@ -186,6 +233,28 @@ mod tests {
         });
         assert_eq!(failure["embeds"][0]["title"], "锁票未成功");
         assert_eq!(failure["embeds"][0]["color"], 0xa64535);
+    }
+
+    #[test]
+    fn builds_preflight_payload() {
+        let failures = vec![("登录态".to_string(), "cookie 已过期".to_string())];
+        let payload = build_preflight_payload(&PreflightNotice {
+            ok: false,
+            checked_at: "2026-12-06 21:00",
+            failures: &failures,
+        });
+        assert_eq!(payload["embeds"][0]["title"], "锁票预检异常");
+        assert_eq!(payload["embeds"][0]["color"], 0xa64535);
+        let desc = payload["embeds"][0]["description"].as_str().unwrap();
+        assert!(desc.contains("登录态"));
+        assert!(!desc.contains("cookie="));
+
+        let recovered = build_preflight_payload(&PreflightNotice {
+            ok: true,
+            checked_at: "2026-12-06 21:10",
+            failures: &[],
+        });
+        assert_eq!(recovered["embeds"][0]["title"], "锁票预检恢复");
     }
 
     #[test]

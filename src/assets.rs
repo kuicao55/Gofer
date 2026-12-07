@@ -38,6 +38,15 @@ const WEB: &[(&str, &[u8])] = &[
     ("favicon.svg", include_bytes!("../web/favicon.svg")),
 ];
 
+/// Whether the on-disk script still matches the bytes embedded in this binary.
+/// `None` means the script is not one of the embedded assets.
+pub fn script_matches_embedded(name: &str) -> Option<bool> {
+    let (_, bytes) = SCRIPTS.iter().find(|(n, _)| *n == name)?;
+    std::fs::read(crate::notify::scripts_dir().join(name))
+        .ok()
+        .map(|disk| disk.as_slice() == *bytes)
+}
+
 /// Materialise embedded assets and point the resolver functions at them unless
 /// the caller provided explicit overrides.
 pub fn materialize() -> Result<()> {

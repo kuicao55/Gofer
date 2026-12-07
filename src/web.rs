@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use askama::Template;
 use axum::body::Body;
-use axum::extract::{Form, Query, State};
+use axum::extract::{Form, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::Deserialize;
@@ -17,6 +17,7 @@ use crate::capabilities;
 use crate::db::{CapabilityStat, RequestRow};
 use crate::demo::DemoJob;
 use crate::discord;
+use crate::lock_preflight;
 use crate::maoyan;
 use crate::notify::{self, XhsBrowserAction};
 use crate::server::{self, AppState};
@@ -76,7 +77,49 @@ pub struct CapabilityView {
     pub queue: usize,
     pub last_at: String,
     pub last_error: String,
+    pub last_error_at: String,
+    pub last_error_request_id: String,
     pub memory: CapabilityMemoryView,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PreflightCheckView {
+    pub label: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PreflightView {
+    pub available: bool,
+    pub ok: bool,
+    pub checked_at: String,
+    pub needs_login: bool,
+    pub ok_count: usize,
+    pub total: usize,
+    pub checks: Vec<PreflightCheckView>,
+}
+
+impl From<&lock_preflight::PreflightOutcome> for PreflightView {
+    fn from(o: &lock_preflight::PreflightOutcome) -> Self {
+        Self {
+            available: true,
+            ok: o.ok,
+            checked_at: o.checked_at.clone(),
+            needs_login: o.needs_login,
+            ok_count: o.checks.iter().filter(|c| c.ok).count(),
+            total: o.checks.len(),
+            checks: o
+                .checks
+                .iter()
+                .map(|c| PreflightCheckView {
+                    label: c.label.clone(),
+                    ok: c.ok,
+                    detail: c.detail.clone(),
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +174,7 @@ struct DashboardTemplate {
     caps_ready: usize,
     caps_total: usize,
     capabilities: Vec<CapabilityView>,
+    lock_preflight: PreflightView,
     tool_notice: String,
     requests: Vec<RequestView>,
 }
@@ -371,6 +415,10 @@ fn tool_notice(code: Option<&str>) -> String {
         Some("xhs_failed") => "小红书浏览器操作失败，请查看 Gofer 日志。".into(),
         Some("wechat_opened") => "已尝试打开微信。".into(),
         Some("wechat_failed") => "打开微信失败，请确认已安装微信。".into(),
+        Some("preflight_ok") => "锁票预检通过。".into(),
+        Some("preflight_fail") => "锁票预检发现异常，详见下方逐项结果。".into(),
+        Some("preflight_busy") => "锁票或演示正在使用浏览器，预检请稍后再试。".into(),
+        Some("preflight_error") => "锁票预检执行失败，请查看 Gofer 日志。".into(),
         _ => String::new(),
     }
 }
@@ -388,6 +436,61 @@ fn webhook_notice(code: Option<&str>) -> String {
         Some("tested") => "测试通知已发送，请到 Discord 频道确认。".into(),
         Some("test_failed") => "测试通知发送失败，请检查 webhook 地址和网络。".into(),
         _ => String::new(),
+    }
+}
+
+/// Run the full lock preflight from the panel. Heading a browser is allowed so
+/// an expired login can be scanned without leaving the panel.
+pub async fn action_lock_preflight(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !auth::same_origin_ok(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin request").into_response();
+    }
+    let headed = lock_preflight::gui_available();
+    let result = lock_preflight::run(&st, headed, true).await;
+    preflight_response(&st, result).await
+}
+
+/// Open a headed browser and wait for login / a challenge without running the
+/// cinema smoke test (lower risk-control footprint).
+pub async fn action_lock_preflight_login(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !auth::same_origin_ok(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin request").into_response();
+    }
+    let headed = lock_preflight::gui_available();
+    let result = lock_preflight::run(&st, headed, false).await;
+    preflight_response(&st, result).await
+}
+
+async fn preflight_response(
+    st: &Arc<AppState>,
+    result: Result<lock_preflight::PreflightOutcome, anyhow::Error>,
+) -> Response {
+    match result {
+        Ok(outcome) => {
+            lock_preflight::store(st, &outcome).await;
+            lock_preflight::apply_state_and_notify(st, &outcome).await;
+            let code = if outcome.ok {
+                "preflight_ok"
+            } else {
+                "preflight_fail"
+            };
+            Redirect::to(&format!("/?tool={code}")).into_response()
+        }
+        Err(e) => {
+            tracing::warn!("lock preflight failed: {e}");
+            let code = if e.to_string().contains("占用") {
+                "preflight_busy"
+            } else {
+                "preflight_error"
+            };
+            Redirect::to(&format!("/?tool={code}")).into_response()
+        }
     }
 }
 
@@ -417,6 +520,30 @@ pub async fn action_lock_webhook(
         return Redirect::to("/?webhook=save_failed").into_response();
     }
     Redirect::to("/?webhook=saved").into_response()
+}
+
+/// Dismiss the capability card's error strip. The ack timestamp is stored per
+/// capability so a *newer* failure shows up again after a refresh.
+pub async fn action_capability_ack_error(
+    State(st): State<Arc<AppState>>,
+    Path(capability): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !auth::same_origin_ok(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin request").into_response();
+    }
+    if !matches!(capability.as_str(), "wechat" | "xhs" | "lock") {
+        return (StatusCode::BAD_REQUEST, "unknown capability").into_response();
+    }
+    let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    if let Err(e) = st
+        .db
+        .set_setting(&last_error_ack_key(&capability), &now)
+        .await
+    {
+        tracing::warn!("save last-error ack failed: {e}");
+    }
+    Redirect::to("/").into_response()
 }
 
 pub async fn action_lock_webhook_test(
@@ -1369,7 +1496,17 @@ async fn build_dashboard(
         }
         let checks_ok = check_views.iter().filter(|c| c.ok).count();
         let checks_total = check_views.len();
-        let last_error = st.db.last_for_capability(id, false).await.ok().flatten();
+        // Only surface the error when the *latest* terminal request failed.
+        // A later success clears the strip; an ack or the TTL hides a stale one.
+        let last_outcome = st.db.last_outcome_for_capability(id).await.ok().flatten();
+        let ack = st
+            .db
+            .get_setting(&last_error_ack_key(id))
+            .await
+            .ok()
+            .flatten();
+        let (last_error, last_error_at, last_error_request_id) =
+            last_error_view(last_outcome, ack.as_deref(), last_error_ttl_hours());
         let (group_id, color) = match id {
             "wechat" => ("wechat", "var(--ok)"),
             "xhs" => ("xhs_browser", "var(--clay)"),
@@ -1398,10 +1535,9 @@ async fn build_dashboard(
             failed_24h: stat.failed,
             queue,
             last_at: stat.last_at.unwrap_or_else(|| "—".into()),
-            last_error: last_error
-                .and_then(|r| r.error)
-                .map(|e| truncate(e.as_str(), 140))
-                .unwrap_or_default(),
+            last_error,
+            last_error_at,
+            last_error_request_id,
             memory: memory_view,
         });
     }
@@ -1431,6 +1567,10 @@ async fn build_dashboard(
     };
     let caps_ready = caps.iter().filter(|c| c.ready).count();
     let caps_total = caps.len();
+    let lock_preflight = lock_preflight::load(st)
+        .await
+        .map(|o| PreflightView::from(&o))
+        .unwrap_or_default();
 
     Ok(DashboardTemplate {
         version: server::VERSION.to_string(),
@@ -1449,6 +1589,7 @@ async fn build_dashboard(
         caps_ready,
         caps_total,
         capabilities: caps,
+        lock_preflight,
         tool_notice,
         requests: recent.iter().map(request_view).collect(),
     })
@@ -1648,6 +1789,70 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+fn last_error_ack_key(capability: &str) -> String {
+    format!("ui.last_error_ack.{capability}")
+}
+
+/// How long a failed request keeps its red strip on the panel. Defaults to
+/// 24h and can be tuned with `GOFER_UI_LAST_ERROR_TTL_HOURS`.
+fn last_error_ttl_hours() -> i64 {
+    std::env::var("GOFER_UI_LAST_ERROR_TTL_HOURS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(24)
+        .clamp(1, 24 * 30)
+}
+
+/// Decide whether the capability card should show the last error.
+///
+/// The strip is shown only when the latest terminal request failed, it is
+/// inside the TTL window, and the user has not acknowledged it. Returns
+/// `(message, local_time, request_id)`; empty when hidden.
+fn last_error_view(
+    row: Option<RequestRow>,
+    ack: Option<&str>,
+    ttl_hours: i64,
+) -> (String, String, String) {
+    let hidden = || (String::new(), String::new(), String::new());
+    let Some(row) = row else {
+        return hidden();
+    };
+    if row.status != "failed" {
+        return hidden();
+    }
+    let message = row
+        .error
+        .clone()
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or_else(|| row.summary.clone());
+    if message.trim().is_empty() {
+        return hidden();
+    }
+    let received = parse_db_time(&row.received_at);
+    if let Some(received) = received {
+        let cutoff = chrono::Utc::now().naive_utc() - chrono::Duration::hours(ttl_hours);
+        if received < cutoff {
+            return hidden();
+        }
+        if let Some(ack) = ack.and_then(parse_db_time) {
+            if ack >= received {
+                return hidden();
+            }
+        }
+    }
+    (
+        truncate(&message, 140),
+        short_time(&row.received_local),
+        row.id,
+    )
+}
+
+/// `requests.received_at` and the ack setting are both stored as UTC
+/// `YYYY-MM-DD HH:MM:SS` strings.
+fn parse_db_time(s: &str) -> Option<chrono::NaiveDateTime> {
+    chrono::NaiveDateTime::parse_from_str(s.trim(), "%Y-%m-%d %H:%M:%S").ok()
+}
+
 fn now_label() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M").to_string()
 }
@@ -1671,5 +1876,73 @@ fn render<T: Template>(t: &T) -> Html<String> {
         Err(e) => Html(format!(
             "<pre style=\"padding:24px;font-family:monospace\">template error: {e}</pre>"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(status: &str, error: Option<&str>, received_at: &str) -> RequestRow {
+        RequestRow {
+            id: "g_test".into(),
+            received_at: received_at.into(),
+            received_local: received_at.into(),
+            started_at: None,
+            finished_at: None,
+            capability: "lock".into(),
+            status: status.into(),
+            duration_ms: None,
+            source: "test".into(),
+            title: String::new(),
+            preview: String::new(),
+            payload_json: "{}".into(),
+            result_json: None,
+            summary: String::new(),
+            error: error.map(String::from),
+        }
+    }
+
+    fn now_db() -> String {
+        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    }
+
+    #[test]
+    fn last_error_shows_only_for_latest_failure() {
+        let failed = row("failed", Some("身份核验"), &now_db());
+        let (msg, _, id) = last_error_view(Some(failed.clone()), None, 24);
+        assert_eq!(msg, "身份核验");
+        assert_eq!(id, "g_test");
+
+        // A later success means the latest terminal request is ok → hidden.
+        let ok = row("ok", None, &now_db());
+        assert!(last_error_view(Some(ok), None, 24).0.is_empty());
+
+        // Running/queued rows are not terminal → hidden.
+    }
+
+    #[test]
+    fn last_error_hides_after_ack_and_ttl() {
+        let failed = row("failed", Some("风控"), &now_db());
+        let ack = now_db();
+        assert!(last_error_view(Some(failed.clone()), Some(&ack), 24)
+            .0
+            .is_empty());
+
+        // A newer failure after the ack shows again.
+        let newer = "2999-01-01 00:00:00";
+        assert!(
+            !last_error_view(Some(row("failed", Some("风控2"), newer)), Some(&ack), 24)
+                .0
+                .is_empty()
+        );
+
+        // Older than the TTL window → hidden.
+        let old = "2026-12-01 00:00:00";
+        assert!(
+            last_error_view(Some(row("failed", Some("旧失败"), old)), None, 24)
+                .0
+                .is_empty()
+        );
     }
 }

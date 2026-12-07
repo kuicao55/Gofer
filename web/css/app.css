@@ -213,6 +213,23 @@ h3 { font-size: 17px; }
   background: #f8ece8; border-radius: var(--radius-sm); color: var(--bad);
   font-size: 12px; line-height: 1.45; word-break: break-word;
 }
+.alert-strip.alert-error {
+  display: flex; align-items: flex-start; gap: 12px;
+}
+.alert-error-body { flex: 1; min-width: 0; }
+.alert-error-text { font-weight: 500; }
+.alert-error-meta {
+  margin-top: 4px; font-family: var(--mono); font-size: 10.5px;
+  color: var(--muted); overflow-wrap: anywhere;
+}
+.alert-error-meta a { color: inherit; }
+.alert-dismiss { flex: none; }
+.alert-dismiss button {
+  border: 0; background: transparent; color: var(--bad);
+  font-size: 18px; line-height: 1; padding: 0 2px; cursor: pointer;
+  border-radius: 4px;
+}
+.alert-dismiss button:hover { background: #f0dcd6; }
 .agent-checks { margin-top: 10px; max-height: 340px; overflow: auto; padding-right: 4px; }
 .agent-checks .health-row { font-size: 12px; padding: 7px 0; }
 .agent-checks .health-val { font-size: 10.5px; text-align: right; max-width: 58%; overflow-wrap: anywhere; }
@@ -694,6 +711,25 @@ dialog p { color: var(--muted); font-size: 13px; margin: 0 0 16px; }
 
 /* ---------- capability actions ---------- */
 .cap-actions { display: flex; gap: 8px; margin-top: 12px; margin-bottom: 12px; align-items: center; }
+
+/* ---------- lock preflight ---------- */
+.preflight-block {
+  margin: 4px 0 14px; padding: 10px 12px;
+  border: 1px solid var(--surface-2); border-radius: var(--radius-sm);
+  background: var(--surface-3);
+}
+.preflight-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  font-size: 12px;
+}
+.preflight-title { font-weight: 600; }
+.preflight-state { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+.preflight-state.ok { color: var(--ok); }
+.preflight-state.bad { color: var(--bad); }
+.preflight-checks { margin-top: 6px; }
+.preflight-checks .health-row { font-size: 11.5px; padding: 6px 0; }
+.preflight-checks .health-val { font-size: 10.5px; text-align: right; max-width: 62%; overflow-wrap: anywhere; }
+.preflight-empty { margin-top: 6px; color: var(--muted); font-size: 11.5px; }
 
 /* ---------- inline precheck actions ---------- */
 .check-action {

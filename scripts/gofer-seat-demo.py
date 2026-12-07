@@ -37,6 +37,8 @@ DEFAULT_SCREENSHOT_DIR = (
     / "gofer" / "demo-screenshots"
 )
 SCREENSHOT_DIR = DEFAULT_SCREENSHOT_DIR
+# 诊断文件目录：跟随脚本所在 runtime 目录，避免写死某个用户路径。
+CACHE_DIR = Path(__file__).resolve().parent / ".cache"
 MAOYAN_BASE = "https://www.maoyan.com"
 MAOYAN_FILMS = f"{MAOYAN_BASE}/films"
 
@@ -765,11 +767,9 @@ def _dump_available_showtimes(page: Page) -> list[dict]:
 
     # 1) dump 整页 HTML，便于本地检查
     try:
-        Path("/Users/kuicao/Applications/maoyan-booker/.cache").mkdir(
-            parents=True, exist_ok=True
-        )
-        html_path = "/Users/kuicao/Applications/maoyan-booker/.cache/page.html"
-        Path(html_path).write_text(page.content(), encoding="utf-8")
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        html_path = CACHE_DIR / "page.html"
+        html_path.write_text(page.content(), encoding="utf-8")
         print(f"[dump] 页面 HTML 已存到 {html_path}")
     except Exception as e:
         print(f"[dump] 存 HTML 失败: {e}")
@@ -1502,7 +1502,7 @@ def run_range_mode(page: Page, args):
         raise RuntimeError(
             f"时间范围 {args.show_time_range}（{date_norm}）内没有可选场次。\n"
             f"页面上扫到的场次:\n{avail_str}\n"
-            f"HTML: /Users/kuicao/Applications/maoyan-booker/.cache/page.html")
+            f"HTML: {CACHE_DIR}/page.html")
     for s in sessions:
         print(f"    ✓ {s['time']}"
               + (f" {s.get('hall', '')}" if s.get('hall') else "")
@@ -1745,7 +1745,7 @@ def click_showtime(page: Page, show_id: str | None, target_time: str | None,
             f"找不到场次 time={target_time!r} date={target_date!r} "
             f"movie_id={movie_id!r}。\n{avail_str}\n"
             f"截图: {SCREENSHOT_DIR}/99_showtime_not_found.png\n"
-            f"HTML: /Users/kuicao/Applications/maoyan-booker/.cache/page.html"
+            f"HTML: {CACHE_DIR}/page.html"
         )
 
     # 2) 等"扫码下载APP"浮窗出现

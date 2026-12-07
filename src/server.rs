@@ -353,6 +353,15 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(web::action_tools_wechat_open),
         )
         .route("/actions/update/install", post(web::action_update_install))
+        .route(
+            "/actions/capability/:capability/ack-error",
+            post(web::action_capability_ack_error),
+        )
+        .route("/actions/lock/preflight", post(web::action_lock_preflight))
+        .route(
+            "/actions/lock/preflight/login",
+            post(web::action_lock_preflight_login),
+        )
         .route("/actions/lock/webhook", post(web::action_lock_webhook))
         .route(
             "/actions/lock/webhook/test",
@@ -1300,6 +1309,7 @@ pub async fn run(cfg: ServerConfig) -> Result<()> {
     });
 
     state.start_memory_sampler();
+    crate::lock_preflight::spawn_scheduler(state.clone());
 
     if let Ok(n) = state
         .db
