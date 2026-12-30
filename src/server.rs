@@ -22,6 +22,7 @@ use crate::db::{CapabilityStat, Db, RequestRow, Stats24h};
 use crate::demo::{self, DemoConfig, DemoJob, DemoShared};
 use crate::discord;
 use crate::lock::{self, LockArgs, LockResult};
+use crate::lock_log;
 use crate::notify;
 use crate::web;
 
@@ -149,6 +150,7 @@ pub struct NotifyJob {
 #[derive(Debug, Clone)]
 pub struct LockJob {
     pub request_id: String,
+    pub source: String,
     pub event_id: Option<String>,
     pub watch_id: Option<String>,
     pub movie_id: i64,
@@ -397,6 +399,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/requests", get(requests_api))
         .route("/api/v1/requests/:id", get(request_api))
         .route("/v1/requests/:id", get(request_api))
+        .route("/api/v1/lock/logs", get(lock_logs_api))
+        .route("/v1/lock/logs", get(lock_logs_api))
         .route("/api/v1/stats", get(stats_api))
         .route("/v1/stats", get(stats_api))
         .route("/api/v1/service", get(service_api))
@@ -718,6 +722,25 @@ async fn request_api(
     }
 }
 
+async fn lock_logs_api(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<ListQuery>,
+) -> Response {
+    if let Err(r) = auth(&st, &headers) {
+        return *r;
+    }
+    let limit = q.limit.unwrap_or(20).clamp(1, 500) as usize;
+    match lock_log::recent(limit) {
+        Ok(logs) => Json(json!({
+            "logs": logs,
+            "dir": lock_log::lock_log_dir().display().to_string(),
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 async fn stats_api(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(r) = auth(&st, &headers) {
         return *r;
@@ -890,6 +913,7 @@ async fn lock_handler(
     let callback_token = request_token(&headers);
     let job = LockJob {
         request_id: id.clone(),
+        source: source.clone(),
         event_id: req.event_id,
         watch_id: req.watch_id,
         movie_id: req.movie_id,
@@ -1094,6 +1118,49 @@ fn execute_notify(job: &NotifyJob, dry_run: bool) -> Result<String, String> {
     }
 }
 
+fn lock_attempt_entry(
+    job: &LockJob,
+    args: &LockArgs,
+    code: &str,
+    ok: bool,
+    summary: &str,
+    error: Option<&str>,
+    elapsed_ms: i64,
+    stdout: &str,
+    stderr: &str,
+) -> Value {
+    json!({
+        "schema": 1,
+        "ts": chrono::Local::now().to_rfc3339(),
+        "request_id": job.request_id,
+        "source": job.source,
+        "event_id": job.event_id,
+        "watch_id": job.watch_id,
+        "args": {
+            "cinema_id": args.cinema_id,
+            "cinema_name": job.cinema_name,
+            "movie_id": args.movie_id,
+            "movie_name": job.movie_name,
+            "show_date": args.show_date,
+            "time_range": args.time_range,
+            "num_seats": args.num_seats,
+            "imax_only": args.imax_only,
+            "seats": args.seats,
+            "confirm": args.confirm,
+            "headless": args.headless,
+        },
+        "result": code,
+        "ok": ok,
+        "summary": summary,
+        "error": error,
+        "elapsed_ms": elapsed_ms,
+        "trace_events": lock_log::parse_trace_events(stdout),
+        "stdout": stdout,
+        "stderr": stderr,
+        "screenshot_dir": lock::booker_screenshots_dir().display().to_string(),
+    })
+}
+
 async fn lock_worker(st: Arc<AppState>, mut rx: mpsc::Receiver<LockJob>) {
     while let Some(job) = rx.recv().await {
         st.lock_queue.fetch_sub(1, Ordering::SeqCst);
@@ -1117,6 +1184,20 @@ async fn lock_worker(st: Arc<AppState>, mut rx: mpsc::Receiver<LockJob>) {
             Err(e) => {
                 let duration = started.elapsed().as_millis() as i64;
                 let details = e.to_string();
+                let entry = lock_attempt_entry(
+                    &job,
+                    &args,
+                    "Error",
+                    false,
+                    "锁票失败",
+                    Some(&details),
+                    duration,
+                    "",
+                    &details,
+                );
+                if let Err(le) = lock_log::append_attempt(&entry) {
+                    tracing::warn!("写锁票日志失败: {le}");
+                }
                 let _ = st
                     .db
                     .finish(
@@ -1148,12 +1229,35 @@ async fn lock_worker(st: Arc<AppState>, mut rx: mpsc::Receiver<LockJob>) {
         let ok = outcome.result == LockResult::Ok;
         let code = lock_result_code(outcome.result);
         let summary = outcome.summary();
+        let log_entry = lock_attempt_entry(
+            &job,
+            &args,
+            code,
+            ok,
+            &summary,
+            if ok { None } else { Some(&summary) },
+            duration,
+            &outcome.stdout,
+            &outcome.stderr,
+        );
+        let trace_count = log_entry
+            .get("trace_events")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        if let Err(e) = lock_log::append_attempt(&log_entry) {
+            tracing::warn!("写锁票日志失败: {e}");
+        }
+        let log_file = lock_log::today_file();
         let result = json!({
             "result": code,
             "ok": ok,
             "elapsed_sec": outcome.elapsed.as_secs_f64(),
-            "stdout_tail": tail(&outcome.stdout, 3000),
+            "elapsed_ms": duration,
+            "stdout_tail": tail(&lock_log::strip_trace_lines(&outcome.stdout), 3000),
             "stderr_tail": tail(&outcome.stderr, 2000),
+            "trace_count": trace_count,
+            "log_file": log_file.display().to_string(),
         });
         let _ = st
             .db
@@ -1249,6 +1353,7 @@ async fn post_lock_callback(
 fn lock_result_code(r: LockResult) -> &'static str {
     match r {
         LockResult::Ok => "Ok",
+        LockResult::Unverified => "Unverified",
         LockResult::DryRun => "DryRun",
         LockResult::ShowGone => "ShowGone",
         LockResult::Error => "Error",
@@ -1338,6 +1443,7 @@ pub async fn run(cfg: ServerConfig) -> Result<()> {
     tokio::spawn(async move {
         loop {
             let _ = prune_db.prune(retention).await;
+            let _ = lock_log::prune(retention);
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
     });

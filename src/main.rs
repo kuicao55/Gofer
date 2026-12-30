@@ -133,6 +133,18 @@ enum Command {
         json: bool,
     },
 
+    /// Show recent structured lock-attempt logs.
+    LockLogs {
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+        #[arg(long, env = "GOFER_URL", default_value = "http://127.0.0.1:8790")]
+        server: String,
+        #[arg(long, env = "GOFER_TOKEN")]
+        token: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Print service health and capability readiness.
     Health {
         #[arg(long, env = "GOFER_URL", default_value = "http://127.0.0.1:8790")]
@@ -318,6 +330,41 @@ async fn main() -> Result<()> {
                     first_nonempty(&r, &["error", "summary", "title", "preview"])
                 );
             }
+            Ok(())
+        }
+        Command::LockLogs {
+            limit,
+            server,
+            token,
+            json,
+        } => {
+            let client = Client::new(server, token)?;
+            let v = client.get(&format!("/v1/lock/logs?limit={limit}")).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            let logs = v["logs"].as_array().cloned().unwrap_or_default();
+            println!(
+                "{:<10} {:<20} {:<11} {:<8} SUMMARY",
+                "ID", "TIME", "RESULT", "ELAPSED"
+            );
+            for e in logs {
+                let ts = s(&e, "ts");
+                let ts_short: String = ts.chars().take(19).collect();
+                println!(
+                    "{:<10} {:<20} {:<11} {:<8} {}",
+                    s(&e, "request_id"),
+                    ts_short.replace('T', " "),
+                    s(&e, "result"),
+                    e.get("elapsed_ms")
+                        .and_then(|v| v.as_i64())
+                        .map(|ms| format!("{ms}ms"))
+                        .unwrap_or_else(|| "—".into()),
+                    first_nonempty(&e, &["summary", "error"])
+                );
+            }
+            println!("\nlog dir: {}", s(&v, "dir"));
             Ok(())
         }
         Command::Health { server, json } => {

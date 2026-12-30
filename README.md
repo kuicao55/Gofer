@@ -753,7 +753,20 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kuicao.gofer.plist
   有 GUI 会话的机器会打开 headed 浏览器等待扫码 / 完成验证（与真实锁票共用 profile 锁）。
 - `GOFER_LOCK_CHECK_INTERVAL_SECS` 可开启后台定时预检（默认 `1800` 秒，最小 `600`；`0` 关闭）。
   定时检查默认 headless，仅在状态从正常变为异常（及恢复）时发一条 Discord 通知。
-- 结果码：`Ok`、`ShowGone`、`Error`、`Timeout`、`Unknown`。
+- 结果码：`Ok`、`Unverified`、`ShowGone`、`Error`、`Timeout`、`Unknown`。
+  `Ok` 仅在 booker 验证到订单号 / 支付倒计时 / 支付页后返回；点击了确认选座
+  但未确认到订单会返回 `Unverified`（不会当成成功，也不会顺延锁下一场）。
+- 同场次抢座：一次评估会排出多个候选座位批次。点选前发现座位已被抢会立即
+  通过备用批次重新尝试；点击后页面明确提示座位不可售时也会刷新选座图重选，
+  不会先跳到下一场次。没有明确被拒信号时仍按 `Unverified` 停止，避免双锁。
+- 结构化锁票日志：每次锁票（含启动失败）都会追加一行 JSON 到
+  `~/.local/state/gofer/logs/lock-YYYY-MM-DD.jsonl`。字段包含请求参数、
+  结果/摘要/耗时、解析后的 booker `[trace]` 事件（场次评估、候选批次、
+  选座尝试、点击/提交/被抢座耗时）、完整 stdout/stderr 和截图目录。
+  日志文件权限 `0600`，保留天数同 `GOFER_RETENTION_DAYS`。
+  查看方式：`gofer lock-logs --limit 20`，或
+  `GET /v1/lock/logs?limit=20`（需 token）；请求记录的 `result_json`
+  里也会带 `log_file` / `trace_count`。
 - 风控 / 身份核验页会被明确识别，不再误报为「没有可选场次」。
 - `callback_url` 是 best-effort，不保证送达；以面板/SQLite 状态为准。
 - 可选 Discord webhook 通知（预检项里配置）；成功/失败都会发送，best-effort，不影响锁票结果。
@@ -1047,7 +1060,8 @@ Gofer token: 与 Gofer 的 GOFER_TOKEN 一致
 | `GOFER_LOCK_HEADLESS` | booker 默认 headless | `true` |
 | `GOFER_LOCK_CHECK_INTERVAL_SECS` | 后台锁票预检间隔（秒，最小 600；`0` 关闭） | `1800` |
 | `GOFER_UI_LAST_ERROR_TTL_HOURS` | 面板失败提示保留时长（小时） | `24` |
-| `GOFER_RETENTION_DAYS` | 请求历史保留天数 | `30` |
+| `GOFER_RETENTION_DAYS` | 请求历史与锁票日志保留天数 | `30` |
+| `GOFER_LOCK_LOG_DIR` | 可选；覆盖结构化锁票日志目录 | `~/.local/state/gofer/logs` |
 | `GOFER_SCRIPTS_DIR` | 可选；覆盖内置脚本目录（release 默认用内置） | 内置 / 源码 `<repo>/scripts` |
 | `GOFER_WEB_DIR` | 可选；覆盖内置面板静态资源目录 | 内置 / 源码 `<repo>/web` |
 | `MAOYAN_BOOKER_DIR` | uv/Playwright 环境与 profile 目录；锁票脚本已内置 | `~/Applications/maoyan-booker` |

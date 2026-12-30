@@ -11,6 +11,8 @@ dry-run（默认）只截图不真锁；加 --confirm 才会点"确认选座"。
 """
 
 import argparse
+import itertools
+import json
 import re
 import sys
 import time
@@ -62,11 +64,19 @@ NOT_LOGGED_IN_SELECTORS = [
 DEFAULT_ROW_PREFERENCE = "G,H,F,J,K,I,E,D,C,B,A"
 
 
-class ConfirmClickedError(RuntimeError):
-    """确认选座按钮已点击、但点击后的收尾步骤失败。
+class OrderUnverifiedError(RuntimeError):
+    """已点击确认选座/提交订单，但没能验证到真实订单（订单号/支付倒计时/支付页）。
 
-    用于时间范围模式防双锁：`btn.click()` 一发出就算锁上了，
-    之后任何异常都不能再"顺延到下一名"去锁别的场次。
+    用于时间范围模式防双锁：点击一旦发出就不能再"顺延到下一名"，
+    同时也不能把这种未验证状态当成锁票成功（issue #13）。
+    """
+
+
+class SeatsTakenError(RuntimeError):
+    """页面明确提示座位已被抢/不可售，订单未创建：可安全刷新选座图换下一批。
+
+    只在点击后仍停留在选座页/订单页、且**新出现**「已被抢/已售出」等提示时抛出；
+    没有明确拒绝信号时一律走 OrderUnverifiedError，绝不冒险重试（防双锁）。
     """
 
 
@@ -338,6 +348,25 @@ def _normalize_date(date_str: str | None) -> str | None:
 
 
 # ----------------- 工具函数 -----------------
+
+def _trace(event: str, **fields):
+    """输出结构化 trace 行（`[trace] {json}`），Gofer 会写入锁票日志 JSONL。
+
+    只记录关键决策与耗时，供事后分析抢座/失败原因；普通日志（[lock]/[seat]）
+    的 marker 规则不受影响。
+    """
+    rec = {"ts_ms": int(time.time() * 1000), "event": event}
+    rec.update(fields)
+    try:
+        print("[trace] " + json.dumps(rec, ensure_ascii=False,
+                                     separators=(",", ":")), flush=True)
+    except Exception:
+        pass
+
+
+def _ms_since(start: float) -> int:
+    return int((time.perf_counter() - start) * 1000)
+
 
 def shot(page: Page, name: str):
     """截图到 screenshots/。包 try/except — page 被关/导航掉了不要让脚本崩。"""
@@ -1330,15 +1359,11 @@ def _find_sessions_in_range(page: Page, start_min: int, end_min: int,
     return matched, all_rows
 
 
-def _best_batch_in_zone(seats: list[Seat], num_seats: int,
-                        force_consecutive: bool,
-                        row_preference: list[str],
+def _filter_zone_seats(seats: list[Seat], row_preference: list[str],
                         centers: dict[str, float]) -> list[Seat]:
-    """最佳位置区域内凑 num_seats 张（连坐/独立）的最优批次。
+    """最佳位置区域 = 偏好前 3 排（最佳排+前后次佳排） × 该排中心列 ±3。
 
-    区域 = 偏好前 3 排（最佳排+前后次佳排） × 该排中心列 ±3。
     列号按排独立编号，所以每一排要用自己的中心列判断，不能共用全局范围。
-    该场次能否在区域内凑出可行批次 → 返回非空 list（区内最优，列号物理连续）。
     """
     zone_rows = set(row_preference[:3])
     zseats = []
@@ -1349,6 +1374,15 @@ def _best_batch_in_zone(seats: list[Seat], num_seats: int,
         lo, hi = int(center) - 3, int(center) + 3
         if lo <= s.col <= hi:
             zseats.append(s)
+    return zseats
+
+
+def _best_batch_in_zone(seats: list[Seat], num_seats: int,
+                        force_consecutive: bool,
+                        row_preference: list[str],
+                        centers: dict[str, float]) -> list[Seat]:
+    """最佳位置区域内凑 num_seats 张（连坐/独立）的最优批次。"""
+    zseats = _filter_zone_seats(seats, row_preference, centers)
     if force_consecutive:
         return _select_consecutive(zseats, num_seats, row_preference)
     return _select_individual(zseats, num_seats)
@@ -1368,6 +1402,7 @@ def _evaluate_session(page: Page, session: dict,
     """
     time_str = session["time"]
     url = session["url"]
+    started = time.perf_counter()
     print(f"\n[range-eval] 评估 {time_str} … ({url[:70]})")
     last_err: Exception | None = None
     for attempt in range(2):
@@ -1383,8 +1418,11 @@ def _evaluate_session(page: Page, session: dict,
             if attempt == 0:
                 print(f"[range-eval] {time_str} 选座页加载失败，重试一次: {e!r}")
     if last_err is not None:
+        reason = f"选座页加载失败: {last_err!r}"
+        _trace("session_eval", time=time_str, ok=False, reason=reason,
+               elapsed_ms=_ms_since(started))
         return {"time": time_str, "url": url, "price": session.get("price", ""),
-                "reason": f"选座页加载失败: {last_err!r}"}
+                "reason": reason}
 
     try:
         # 动态行偏好（复刻 select_seats 开头逻辑）
@@ -1395,11 +1433,17 @@ def _evaluate_session(page: Page, session: dict,
         seats = collect_seats(page)
         # 选座图没加载出来判断：.seat 元素一个都没有
         if page.locator(".seat").count() == 0:
+            reason = "选座图未加载（.seat 元素为 0）"
+            _trace("session_eval", time=time_str, ok=False, reason=reason,
+                   elapsed_ms=_ms_since(started))
             return {"time": time_str, "url": url, "price": session.get("price", ""),
-                    "reason": "选座图未加载（.seat 元素为 0）"}
+                    "reason": reason}
         if not seats:
+            reason = "无可用座位（全部售罄？）"
+            _trace("session_eval", time=time_str, ok=False, reason=reason,
+                   elapsed_ms=_ms_since(started))
             return {"time": time_str, "url": url, "price": session.get("price", ""),
-                    "reason": "无可用座位（全部售罄？）"}
+                    "reason": reason}
         # 兜底：连动态行偏好都没算出来时，按实际存在的行当偏好，保证连坐可算
         if not row_preference:
             row_preference = sorted({s.row for s in seats})
@@ -1411,15 +1455,19 @@ def _evaluate_session(page: Page, session: dict,
             s._score = seat_score(s, centers, pref_rank, n_rows)
 
         if force_consecutive:
-            batch = _select_consecutive(seats, num_seats, row_preference)
+            candidates = _rank_consecutive(seats, num_seats, row_preference)
         else:
-            batch = _select_individual(seats, num_seats)
-        if not batch:
+            candidates = _rank_individual(seats, num_seats)
+        if not candidates:
             mode = "连续" if force_consecutive else "独立"
+            reason = f"{num_seats} 个{mode}可售座位不足"
+            _trace("session_eval", time=time_str, ok=False, reason=reason,
+                   available_seats=len(seats), elapsed_ms=_ms_since(started))
             return {"time": time_str, "url": url,
                     "price": session.get("price", ""),
-                    "reason": f"{num_seats} 个{mode}可售座位不足"}
+                    "reason": reason}
 
+        batch = candidates[0]
         batch.sort(key=lambda s: (s.row, s.col))
         avg = sum(s._score for s in batch) / len(batch)
         top = max(s._score for s in batch)
@@ -1428,8 +1476,12 @@ def _evaluate_session(page: Page, session: dict,
 
         # 最佳位置区域硬性条件：偏好前 3 排 × 中心列 ±3，凑 num_seats 张连坐。
         # 该场次能否在区域内凑出可行批次 → zone_batch 非空（区外最优也算进去）。
-        zone_batch = _best_batch_in_zone(seats, num_seats, force_consecutive,
-                                         row_preference, centers)
+        zseats = _filter_zone_seats(seats, row_preference, centers)
+        if force_consecutive:
+            zone_batches = _rank_consecutive(zseats, num_seats, row_preference)
+        else:
+            zone_batches = _rank_individual(zseats, num_seats)
+        zone_batch = zone_batches[0] if zone_batches else []
         zone_picked = [(s.row, s.col) for s in zone_batch]
         zone_avg = (sum(s._score for s in zone_batch) / len(zone_batch)
                     if zone_batch else None)
@@ -1441,12 +1493,62 @@ def _evaluate_session(page: Page, session: dict,
             print(f"[range-eval] {time_str} 最佳区域 "
                   f"(行 {'/'.join(row_preference[:3])} {zone_desc}) "
                   f"内最优批次 {zone_picked}  均分 {zone_avg:.3f} ✓")
+        candidates_rc = [[(s.row, s.col) for s in b] for b in candidates]
+        zone_candidates_rc = [[(s.row, s.col) for s in b] for b in zone_batches]
+        _trace("session_eval", time=time_str, ok=True, url=url,
+               available_seats=len(seats), best=picked,
+               avg_score=round(avg, 4), top_score=round(top, 4),
+               zone_batch=zone_picked,
+               zone_avg=round(zone_avg, 4) if zone_avg is not None else None,
+               candidates=len(candidates_rc),
+               zone_candidates=len(zone_candidates_rc),
+               elapsed_ms=_ms_since(started))
         return {"time": time_str, "url": url, "price": session.get("price", ""),
                 "batch": picked, "avg_score": avg, "top_score": top,
-                "zone_batch": zone_picked, "zone_avg": zone_avg}
+                "zone_batch": zone_picked, "zone_avg": zone_avg,
+                "candidates": candidates_rc,
+                "zone_candidates": zone_candidates_rc}
     except Exception as e:
+        reason = f"评估异常: {e!r}"
+        _trace("session_eval", time=time_str, ok=False, reason=reason,
+               elapsed_ms=_ms_since(started))
         return {"time": time_str, "url": url, "price": session.get("price", ""),
-                "reason": f"评估异常: {e!r}"}
+                "reason": reason}
+
+
+def _select_batch_fast(page: Page, batch: list[tuple[str, int]],
+                       click_delay: float = 0.05) -> tuple[bool, int, str]:
+    """快速点选预先算好的候选批次（不再全图扫描/重新评分）。
+
+    先检查所有座位仍可售再点击，避免点了一半失败；返回
+    (ok, 已点中数量, 失败原因)。同场次抢座时要快，所以点击间隔很小。
+    """
+    locs = []
+    for row, col in batch:
+        loc = page.locator(
+            f".seat.selectable[data-row-id='{row}'][data-column-id='{col}']").first
+        if loc.count() == 0:
+            return False, 0, f"座位 {row}{col} 已不可售"
+        locs.append((row, col, loc))
+    picked = []
+    for row, col, loc in locs:
+        try:
+            loc.click(timeout=1500)
+        except Exception as e:
+            err = str(e).lower()
+            if "intercept" in err or "modal" in err or "obscures" in err:
+                close_xseats_notice_modal(page)
+                try:
+                    loc.click(timeout=1500)
+                except Exception as e2:
+                    return False, len(picked), f"点击座位 {row}{col} 失败: {e2!r}"
+            else:
+                return False, len(picked), f"点击座位 {row}{col} 失败: {e!r}"
+        picked.append(f"{row}{col}")
+        if click_delay:
+            time.sleep(click_delay)
+    print(f"[seat] 手动选中: {picked}")
+    return True, len(picked), ""
 
 
 def _try_lock_session(page: Page, session: dict,
@@ -1455,7 +1557,8 @@ def _try_lock_session(page: Page, session: dict,
                       center_col: float | None,
                       auto_row_preference: bool,
                       confirm: bool,
-                      zone_only: bool = False) -> str:
+                      zone_only: bool = False,
+                      preloaded_ev: dict | None = None) -> str:
     """进一个场次：评估可售性 → pick 座位 → 锁票（或 dry-run 停点）。
 
     confirm=False: 评估成功就 pick + stop_before_confirm（dry-run 对第一名用）
@@ -1464,56 +1567,113 @@ def _try_lock_session(page: Page, session: dict,
                    并**精确点选区域批次**（不是全局最优批次）。用于范围模式
                    "第一场落入最佳区域就锁"的硬性条件，顺延场次同样走区域。
 
+    抢座优化：同场次内一次评估会排出多个候选批次；若某批座位在点选前已被
+    别人抢走（或点击后页面明确提示座位不可售），立刻在同一场次换下一批，
+    不会先跳到下一场次；刷新选座图后重新评估最新可售座位继续尝试（有上限）。
+
     Returns:
-      "locked"                — 已点确认（或 dry-run 已 pick 停点）。停止后续场次。
-      "failed_before_click"   — 可售性/先导检查失败，未触发 confirm.click，可安全顺延。
-      "failed_after_click"    — confirm.click 后异常，可能已锁，绝不能顺延。
+      "locked"                  — 已验证锁票成功（或 dry-run 已 pick 停点）。停止后续场次。
+      "failed_before_click"     — 可售性/先导检查失败（或同场候选都抢不到，订单未创建），
+                                  未创建订单，可安全顺延到下一场。
+      "unverified_after_click"  — 已点击确认但未确认到订单，绝不能顺延（防双锁）。
     """
-    ev = _evaluate_session(page, session, num_seats, force_consecutive,
-                           row_preference, center_col, auto_row_preference)
-    if "reason" in ev:
-        print(f"[lock] {session['time']} 不可行: {ev['reason']}")
-        return "failed_before_click"
-    if zone_only and not ev.get("zone_batch"):
-        print(f"[lock] {session['time']} 无最佳区域批次，不锁")
-        return "failed_before_click"
-
     time_str = session["time"]
-    # pick 座位（在 _evaluate_session 已加载的同一页面上现选现点，locator 有效）
-    try:
-        if zone_only:
-            # 区域硬性条件：精确点选区域最优批次（zone_batch）
-            spec = [f"{r}排{c}座" for r, c in ev["zone_batch"]]
-            select_seats(page, spec, "manual", num_seats=num_seats,
-                         force_consecutive=force_consecutive,
-                         row_preference=row_preference or None,
-                         center_col=center_col,
-                         auto_row_preference=auto_row_preference)
+    max_lock_attempts = 4  # 同一场次最多真正点中座位并尝试确认的次数
+    max_refreshes = 2      # 刷新选座图重新评估的次数上限（每次刷新有网络开销）
+    lock_attempts = 0
+    refreshes = 0
+
+    # 命中区域模式时，run_range_mode 刚评估完目标场次，页面还停在它的选座图；
+    # 复用这份结果可省掉一次 goto + networkidle（抢座时这几秒很关键）。
+    first_ev = preloaded_ev if (
+        preloaded_ev is not None
+        and "reason" not in preloaded_ev
+        and _page_url(page) == session["url"]
+    ) else None
+
+    while lock_attempts < max_lock_attempts and refreshes <= max_refreshes:
+        if first_ev is not None:
+            ev = first_ev
+            first_ev = None
         else:
-            select_seats(page, None, "manual", num_seats=num_seats,
-                         force_consecutive=force_consecutive,
-                         row_preference=row_preference or None,
-                         center_col=center_col,
-                         auto_row_preference=auto_row_preference)
-    except Exception as e:
-        print(f"[lock] {time_str} pick 失败: {e!r}")
-        return "failed_before_click"
+            ev = _evaluate_session(page, session, num_seats, force_consecutive,
+                                   row_preference, center_col, auto_row_preference)
+        if "reason" in ev:
+            print(f"[lock] {time_str} 不可行: {ev['reason']}")
+            _trace("session_result", time=time_str, result="failed_before_click",
+                   reason=ev["reason"])
+            return "failed_before_click"
+        if zone_only and not ev.get("zone_batch"):
+            print(f"[lock] {time_str} 无最佳区域批次，不锁")
+            _trace("session_result", time=time_str, result="failed_before_click",
+                   reason="无最佳区域批次")
+            return "failed_before_click"
 
-    if not confirm:
-        stop_before_confirm(page)
-        return "locked"
+        candidates = ev.get("zone_candidates" if zone_only else "candidates") or []
+        if not candidates:
+            one = ev.get("zone_batch" if zone_only else "batch") or []
+            if one:
+                candidates = [one]
+        if not candidates:
+            print(f"[lock] {time_str} 没有可尝试的候选批次")
+            return "failed_before_click"
 
-    # 真锁：click 发出前失败可顺延（RuntimeError）；click 发出后异常→
-    # ConfirmClickedError 必须中止（防双锁）。两者都从 click_confirm 抛出。
-    try:
-        click_confirm(page)
-    except ConfirmClickedError as e:
-        print(f"[lock] {time_str} {e}")
-        return "failed_after_click"
-    except Exception as e:
-        print(f"[lock] {time_str} click_confirm 失败: {e!r}")
-        return "failed_before_click"
-    return "locked"
+        for cand in candidates:
+            cand_str = "".join(f"{r}{c}" for r, c in cand)
+            sel_started = time.perf_counter()
+            try:
+                ok, clicked, why = _select_batch_fast(page, cand)
+            except Exception as e:
+                ok, clicked, why = False, 0, f"选座异常: {e!r}"
+            _trace("seat_select", time=time_str, batch=cand_str, ok=ok,
+                   clicked=clicked, reason=why, elapsed_ms=_ms_since(sel_started))
+            if not ok:
+                print(f"[lock] {time_str} 候选批次 {cand_str} 选座失败: {why}")
+                if clicked > 0:
+                    # 已经点中部分座位，刷新页面清掉选中状态再重选
+                    lock_attempts += 1
+                    break
+                # 一个都没点上：同页立即试下一批（最快，不计入锁票尝试次数）
+                continue
+            if not confirm:
+                stop_before_confirm(page)
+                return "locked"
+
+            # 真锁：click 发出前失败可顺延（RuntimeError）；点击后页面明确提示
+            # 座位不可售（SeatsTakenError）可安全换下一批；其他未确认状态必须
+            # 中止顺延（防双锁），且不能报成功。
+            lock_attempts += 1
+            try:
+                click_confirm(page)
+            except SeatsTakenError as e:
+                print(f"[lock] {time_str} {e}，立即刷新换下一批座位")
+                break
+            except OrderUnverifiedError:
+                _trace("session_result", time=time_str,
+                       result="unverified_after_click")
+                return "unverified_after_click"
+            except Exception as e:
+                print(f"[lock] {time_str} click_confirm 失败: {e!r}")
+                _trace("seat_select", time=time_str, phase="confirm_precondition",
+                       batch=cand_str, ok=False, reason=str(e))
+                break
+            _trace("session_result", time=time_str, result="locked")
+            return "locked"
+        else:
+            # 本轮候选批次全部选座失败（一个都没点上）：刷新后再看最新可售座位
+            print(f"[lock] {time_str} 候选批次都不可售，刷新选座图重试...")
+
+        if lock_attempts >= max_lock_attempts:
+            break
+        refreshes += 1
+        if refreshes > max_refreshes:
+            break
+        # 下一轮 while 用 _evaluate_session 重新 goto 刷新最新可售座位
+    print(f"[lock] {time_str} 同场次候选座位均已不可用")
+    _trace("session_result", time=time_str, result="failed_before_click",
+           reason="同场次候选座位均已不可用", lock_attempts=lock_attempts,
+           refreshes=refreshes)
+    return "failed_before_click"
 
 
 def run_range_mode(page: Page, args):
@@ -1560,6 +1720,12 @@ def run_range_mode(page: Page, args):
               + (f" {s.get('hall', '')}" if s.get('hall') else "")
               + (f" ¥{s['price']}" if s.get('price') else "")
               + f"  {s['url'][:80]}")
+    _trace("range_start", date=date_norm, movie_id=args.movie_id or "",
+           time_range=args.show_time_range, num_seats=args.num_seats,
+           force_consecutive=args.force_consecutive, imax_only=imax_only,
+           sessions=[{"time": s["time"], "price": s.get("price", ""),
+                      "hall": s.get("hall", ""),
+                      "imax": bool(s.get("imax"))} for s in sessions])
 
     # 2.5 仅 IMAX：非 IMAX 场次直接跳过，不用评估最佳座位
     if imax_only:
@@ -1634,23 +1800,31 @@ def run_range_mode(page: Page, args):
                      for s in sessions[idx:]]
             print(f"[range] --confirm：锁第一场命中区域 {target['time']}，"
                   "失败顺延后续场次")
-        for session in order:
+        _trace("range_target", target=target["time"], fallback=fallback,
+               order=[o["time"] for o in order])
+        for pos, session in enumerate(order):
+            # 命中区域模式：第一步就是刚评估完的 satisfied 场次，页面仍停在
+            # 该场选座图，复用评估结果省一次重载（抢座关键路径）。
+            pre = satisfied if (pos == 0 and not fallback) else None
             res = _try_lock_session(
                 page, session, args.num_seats, args.force_consecutive,
                 row_pref, args.center_col, args.auto_row_preference,
-                confirm=True, zone_only=not fallback)
-            if res == "failed_after_click":
-                print("[range] 已点击确认但后续异常，停止顺延（防双锁）")
+                confirm=True, zone_only=not fallback, preloaded_ev=pre)
+            if res == "unverified_after_click":
+                print("[range] 已点击确认但未确认到订单，停止顺延（防双锁）")
                 return
             if res == "locked":
                 return
         raise RuntimeError("范围内所有目标场次都锁票失败（见上方逐场原因）。")
     else:
+        _trace("range_target", target=target["time"], fallback=fallback,
+               dry_run=True)
         print(f"[range] dry-run：停在被选场次 {target['time']} 确认前")
         session = {"time": target["time"], "url": target["url"]}
         _try_lock_session(page, session, args.num_seats, args.force_consecutive,
                           row_pref, args.center_col, args.auto_row_preference,
-                          confirm=False, zone_only=not fallback)
+                          confirm=False, zone_only=not fallback,
+                          preloaded_ev=satisfied if not fallback else None)
 
 
 def click_showtime(page: Page, show_id: str | None, target_time: str | None,
@@ -2076,9 +2250,10 @@ def select_best_seats(page: Page, n_seats: int, force_consecutive: bool,
     return picks
 
 
-def _select_consecutive(seats: list[Seat], n_seats: int,
-                        row_preference: list[str]) -> list[Seat]:
-    """连坐模式：按行偏好顺序遍历每行，滑动窗口找 N 个物理相邻的最佳组合。
+def _rank_consecutive(seats: list[Seat], n_seats: int,
+                      row_preference: list[str],
+                      limit: int = 40) -> list[list[Seat]]:
+    """连坐模式：返回**所有可行连坐批次**，按优劣排序（最佳在前）。
 
     输入的 seats 只有可售座位，滑动窗口直接滑会跳过中间已售的列——所以窗口内
     必须校验列号严格连续（window[j+1].col == window[j].col + 1），否则两个座位
@@ -2087,7 +2262,8 @@ def _select_consecutive(seats: list[Seat], n_seats: int,
     算法：O(rows × cols) 滑动窗口；窗口得分 = 窗口几何中心的评分。
     偶数张（如 4 座）取中间两座的平均分，避免只用第 3 座评分导致窗口
     系统性偏左/偏右。
-    选最佳窗口（按行偏好顺序，行越靠前越优先，平分时按窗口中心位置更靠前的窗口胜）。
+    排序：得分高优先；平分时行偏好靠前优先；再次平分窗口靠前（i 更小）优先。
+    返回多批次用于同场次「座位被抢 → 快速换下一批」。
     """
     by_row = defaultdict(list)
     for s in seats:
@@ -2095,10 +2271,7 @@ def _select_consecutive(seats: list[Seat], n_seats: int,
     for r in by_row:
         by_row[r].sort(key=lambda x: x.col)
 
-    best_window = None
-    best_score = -1.0
-    best_row_idx = len(row_preference) + 1  # 用于平分时偏好的行胜出
-
+    ranked = []
     for row_idx, row_letter in enumerate(row_preference):
         row_letter = row_letter.strip()
         row_seats = by_row.get(row_letter, [])
@@ -2119,13 +2292,35 @@ def _select_consecutive(seats: list[Seat], n_seats: int,
                     score = window[mid]._score
             else:
                 score = window[0]._score
-            # 平分时：行偏好靠前胜；再次平分：窗口更靠前（i 更小）胜
-            if (score > best_score or
-                    (score == best_score and row_idx < best_row_idx)):
-                best_score = score
-                best_row_idx = row_idx
-                best_window = window
-    return best_window or []
+            ranked.append((score, row_idx, i, window))
+    ranked.sort(key=lambda t: (-t[0], t[1], t[2]))
+    return [t[3] for t in ranked[:limit]]
+
+
+def _select_consecutive(seats: list[Seat], n_seats: int,
+                        row_preference: list[str]) -> list[Seat]:
+    """连坐模式：最佳 N 个物理相邻座位组合。"""
+    ranked = _rank_consecutive(seats, n_seats, row_preference, limit=1)
+    return ranked[0] if ranked else []
+
+
+def _rank_individual(seats: list[Seat], n_seats: int,
+                     limit: int = 40) -> list[list[Seat]]:
+    """非连坐模式：返回多组按总分排序的 top-N 批次（不保证相邻）。"""
+    ordered = sorted(seats, key=lambda s: (-s._score, s.row, s.col))
+    if n_seats == 1:
+        return [[s] for s in ordered[:limit]]
+    if len(ordered) < n_seats:
+        return []
+    # 只在评分最高的前 12 个座位里做组合，避免 C(200,6) 爆炸；重试时刷新页面
+    # 重新评估会补上更靠后的座位。
+    pool = ordered[:min(len(ordered), 12)]
+    combos = []
+    for combo in itertools.combinations(pool, n_seats):
+        total = sum(s._score for s in combo)
+        combos.append((total, combo))
+    combos.sort(key=lambda t: (-t[0], [(s.row, s.col) for s in t[1]]))
+    return [list(c) for _, c in combos[:limit]]
 
 
 def _select_individual(seats: list[Seat], n_seats: int) -> list[Seat]:
@@ -2278,15 +2473,259 @@ def stop_before_confirm(page: Page):
             print("  [warn] 确认按钮仍为 disable 状态 — 选座可能没生效")
 
 
+ORDER_NUMBER_RE = re.compile(r"(?:订单号|订单编号)[:：]?([A-Za-z0-9_-]{4,})")
+PAY_COUNTDOWN_RE = re.compile(r"(?:请)?在?(\d+)分钟内完成支付")
+STATUS_COUNTDOWN_RE = re.compile(r"\d{1,2}分\d{1,2}秒")
+# 订单确认页上可能出现的提交/支付按钮文案（按优先级）。
+SUBMIT_ORDER_TEXTS = (
+    "提交订单", "确认提交订单", "确认下单", "确认订单", "去支付", "立即支付", "确认支付",
+)
+
+
+def _page_url(page: Page) -> str:
+    try:
+        return page.url or ""
+    except Exception:
+        return ""
+
+
+def _page_text(page: Page, limit: int = 12000) -> str:
+    """尽力读取页面可见文本（页面正在导航/已关闭时返回空串）。"""
+    try:
+        txt = page.evaluate("() => (document.body && document.body.innerText) || ''")
+    except Exception:
+        try:
+            txt = page.inner_text("body", timeout=1000)
+        except Exception:
+            txt = ""
+    return (txt or "")[:limit]
+
+
+def _detect_order_signal(page: Page, relaxed: bool = False) -> str:
+    """检测真实订单/支付信号，返回非空描述串表示已确认下单成功。
+
+    强信号（relaxed=False）：订单号、支付倒计时、「订单提交成功」。
+    弱信号（relaxed=True，仅在提交订单后使用）：离开选座页并进入支付/订单页。
+    """
+    url = _page_url(page)
+    low = url.lower()
+    on_xseats = "/xseats" in low
+    text = re.sub(r"\s+", "", _page_text(page))
+    m = ORDER_NUMBER_RE.search(text)
+    if m:
+        return f"订单号 {m.group(1)}"
+    # 选座页本身可能有「请在 X 分钟内完成支付」的提示弹窗（close_xseats_notice_modal
+    # 处理过），所以仍停留在 /xseats 时，倒计时必须同时伴随订单已创建的文案才算数。
+    order_created_words = any(k in text for k in (
+        "待支付", "等待付款", "待付款", "去支付", "立即支付", "确认支付",
+        "订单详情", "订单提交成功", "提交订单成功", "下单成功"))
+    m = PAY_COUNTDOWN_RE.search(text)
+    if m and (not on_xseats or order_created_words):
+        return f"支付倒计时 {m.group(1)} 分钟"
+    if STATUS_COUNTDOWN_RE.search(text) and (
+            not on_xseats or order_created_words) and any(
+            k in text for k in ("支付", "待付款", "等待付款", "订单")):
+        return "支付倒计时"
+    if any(k in text for k in ("订单提交成功", "提交订单成功", "下单成功")):
+        return "订单提交成功"
+    if relaxed and not on_xseats:
+        if any(k in low for k in ("/pay", "cashier", "payment", "/order")):
+            if any(k in text for k in ("支付", "付款", "订单")):
+                return f"支付/订单页 {url[:120]}"
+        if any(k in text for k in (
+                "收银台", "去支付", "立即支付", "确认支付", "等待付款", "待付款", "订单详情")):
+            return "进入支付/订单页"
+    return ""
+
+
+def _find_clickable_button(page: Page, texts: tuple[str, ...],
+                           timeout: float = 0.0) -> dict | None:
+    """在页面里找可见且可点击的指定文案按钮，命中后打 data 属性便于定位。
+
+    timeout > 0 时轮询等待（页面渲染 / 按钮从 disable 变可点）。
+    """
+    deadline = time.time() + timeout
+    while True:
+        try:
+            found = page.evaluate(r"""(texts) => {
+                const compact = s => String(s || '').replace(/\s+/g, '');
+                const want = texts.map(compact);
+                const els = Array.from(document.querySelectorAll(
+                    'button, a, div, span, p, input[type="button"], input[type="submit"], [role="button"]'));
+                let best = null;
+                for (const el of els) {
+                    const txt = compact(el.innerText || el.value || '');
+                    if (!txt) continue;
+                    const exact = want.includes(txt);
+                    const prefix = want.some(w => txt.startsWith(w) && txt.length <= w.length + 8);
+                    if (!exact && !prefix) continue;
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) continue;
+                    if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+                    const cls = String(el.className || '');
+                    if (/(^|[\s_-])disable(d)?($|[\s_-])/i.test(cls)) continue;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden'
+                        || style.pointerEvents === 'none') continue;
+                    const tag = el.tagName.toLowerCase();
+                    const isButton = tag === 'button' || tag === 'a'
+                        || el.getAttribute('role') === 'button' || /btn|button/i.test(cls);
+                    const score = (exact ? 0 : 100)
+                        + (isButton ? 0 : 50)
+                        + Math.min(el.children.length, 10)
+                        + (rect.width * rect.height) / 100000;
+                    if (!best || score < best.score) {
+                        best = {el, score, text: txt.slice(0, 40), tag, cls: cls.slice(0, 80)};
+                    }
+                }
+                if (!best) return null;
+                document.querySelectorAll('[data-gofer-click-target]')
+                    .forEach(e => e.removeAttribute('data-gofer-click-target'));
+                best.el.setAttribute('data-gofer-click-target', '1');
+                best.el.scrollIntoView({block: 'center', inline: 'center'});
+                return {text: best.text, tag: best.tag, cls: best.cls};
+            }""", list(texts))
+            if found:
+                return found
+        except Exception:
+            found = None
+        if time.time() >= deadline:
+            return None
+        time.sleep(0.3)
+
+
+def _click_found_button(page: Page, found: dict):
+    loc = page.locator("[data-gofer-click-target='1']").first
+    try:
+        loc.click(timeout=5000)
+    finally:
+        try:
+            page.evaluate(
+                "() => document.querySelectorAll('[data-gofer-click-target]')"
+                ".forEach(e => e.removeAttribute('data-gofer-click-target'))")
+        except Exception:
+            pass
+
+
+def _wait_page_settle(page: Page, timeout: float = 6.0):
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=int(timeout * 1000))
+    except Exception:
+        pass
+    _wait_networkidle(page, timeout=min(int(timeout * 1000), 5000))
+
+
+# 选座/提交时被抢座的明确提示（仅检测点击后**新出现**的文案，避免静态图例误判）。
+SEAT_REJECT_TEXTS = (
+    "已被抢", "已被预订", "已被占用", "已被购买", "已被其他", "已被他人",
+    "座位已售", "座位已售出", "座位已锁定", "座位被占", "已被锁定",
+    "选座失败", "手慢了", "请重新选座", "请重新选择座位", "重新选择座位",
+)
+
+
+def _detect_seat_rejection(page: Page, before_text: str) -> str:
+    """点击后页面是否**新出现**座位被抢/不可售的明确提示。"""
+    text = _page_text(page)
+    if not text:
+        return ""
+    for word in SEAT_REJECT_TEXTS:
+        if word in text and word not in before_text:
+            if _detect_order_signal(page):
+                return ""
+            return word
+    return ""
+
+
+def _find_order_page(context: BrowserContext, original: Page,
+                     before_ids: set[int], before_url: str,
+                     before_text: str,
+                     timeout: float = 12.0) -> Page | None:
+    """等待点击确认选座后的订单确认页：可能在原 tab 跳转，也可能新开 tab/popup。
+
+    若页面明确提示座位已被抢/不可售（且无订单信号），抛 SeatsTakenError，
+    让调用方立即刷新选座图换下一批座位（订单未创建，不会双锁）。
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        # 1) 新开 tab/popup（context.pages 包含原 page，排除点击前的）
+        try:
+            pages = [p for p in context.pages if not p.is_closed()]
+        except Exception:
+            pages = []
+        for p in reversed(pages):
+            if id(p) in before_ids:
+                continue
+            u = _page_url(p)
+            if u and u != "about:blank":
+                print(f"[lock] 检测到新页面: {u[:120]}")
+                return p
+        # 2) 原页面跳转
+        u = _page_url(original)
+        if u and u != before_url:
+            print(f"[lock] 页面已跳转: {u[:120]}")
+            return original
+        # 3) 被抢座/不可售的明确拒绝提示 → 可安全重选下一批
+        rej = _detect_seat_rejection(original, before_text)
+        if rej:
+            print(f"[lock] 页面提示座位不可售（{rej}），未创建订单，准备换下一批")
+            raise SeatsTakenError(f"所选座位已被抢/不可售（{rej}）")
+        # 4) 同 URL 单页应用 / 弹层：出现订单信号或提交订单按钮
+        if _detect_order_signal(original):
+            return original
+        if _find_clickable_button(original, SUBMIT_ORDER_TEXTS):
+            print("[lock] 页面出现订单确认按钮")
+            return original
+        time.sleep(0.15)
+    return None
+
+
+def _scan_order_signal(context: BrowserContext, preferred: Page,
+                       relaxed: bool) -> tuple[Page | None, str]:
+    """优先检查 preferred 页，再检查其他页（提交后可能又开新 tab）。"""
+    pages = [preferred]
+    try:
+        pages += [p for p in reversed(context.pages)
+                  if p is not preferred and not p.is_closed()]
+    except Exception:
+        pass
+    for p in pages:
+        try:
+            if p.is_closed():
+                continue
+        except Exception:
+            pass
+        sig = _detect_order_signal(p, relaxed=relaxed)
+        if sig:
+            return p, sig
+    return None, ""
+
+
+def _mark_unverified(msg: str, page: Page | None = None):
+    if page is not None:
+        shot(page, "05_order_unverified")
+    _trace("confirm", result="unverified", reason=msg,
+           page_url=_page_url(page) if page is not None else "")
+    print(f"[lock] 未确认订单：{msg}")
+    raise OrderUnverifiedError(msg)
+
+
 def click_confirm(page: Page):
-    """真点确认锁票（高风险，单独函数隔离）。
+    """真点确认选座 → 进入订单确认页 → 提交订单，并验证真实订单信号。
 
     DOM 知识（实测）：
     - 按钮: <div class="confirm-btn disable">确认选座</div>
     - 选中座位后 'disable' class 自动移除，按钮变橙红可点
+    - 点击后可能同 tab 跳转，也可能新开 tab/popup 进入订单确认页（issue #13）
+
+    只有检测到订单号 / 支付倒计时 / 支付页才打印 `[lock] 已锁票成功`；
+    否则打印 `[lock] 未确认订单：...` 并抛 OrderUnverifiedError，由调用方
+    停止顺延（防双锁），Gofer 归类为 Unverified 而不是 Ok。
     """
+    confirm_started = time.perf_counter()
     btn = page.locator(".confirm-btn").first
     if btn.count() == 0:
+        _trace("confirm", result="precondition_error",
+               reason="找不到确认按钮 .confirm-btn")
         raise RuntimeError("找不到确认按钮（.confirm-btn 选择器失效？）")
     # 等 disable 类消失（按钮变可点）
     deadline = time.time() + 5
@@ -2296,20 +2735,102 @@ def click_confirm(page: Page):
             break
         time.sleep(0.2)
     else:
-        raise RuntimeError(
-            f"确认按钮 5s 内未脱离 disable 状态。"
-            f"当前 class={btn.get_attribute('class')!r}，可能没选够座位或被风控")
-    print("[lock] 点击确认锁票...")
-    btn.click()
-    # —— click 已发出 = 锁票已触发；收尾步骤（等待/截图）失败不算"没锁上" ——
-    # 抛 ConfirmClickedError 让范围模式的"顺延下一名"逻辑停下，防双锁。
+        reason = (f"确认按钮 5s 内未脱离 disable 状态。"
+                  f"当前 class={btn.get_attribute('class')!r}，可能没选够座位或被风控")
+        _trace("confirm", result="precondition_error", reason=reason)
+        raise RuntimeError(reason)
+
+    context = page.context
+    before_url = _page_url(page)
+    before_ids = {id(p) for p in context.pages}
+    before_text = _page_text(page)
+    print("[lock] 点击确认选座...")
     try:
-        _wait_networkidle(page, timeout=5000)
-        shot(page, "05_locked")
+        btn.click()
     except Exception as e:
-        raise ConfirmClickedError(
-            f"已点击确认但后续步骤失败（可能已锁票，勿再锁其他场）: {e!r}") from e
-    print("[lock] 已尝试锁票。请到猫眼 App 内支付（15 分钟内）。")
+        # 点击可能已经发出（例如等待导航超时），保守按未确认处理，绝不顺延。
+        _mark_unverified(f"点击确认选座时出错，未确认到订单: {e!r}", page)
+
+    # —— click 已发出：后续任何失败都只能算「未确认订单」，不能顺延 ——
+    try:
+        order_page = _find_order_page(context, page, before_ids, before_url,
+                                      before_text, timeout=12.0)
+        if order_page is None:
+            _mark_unverified(
+                "已点击确认选座，未确认到订单（仍停留在选座页，未进入订单确认页）",
+                page)
+        _wait_page_settle(order_page)
+
+        sig_page, sig = _scan_order_signal(context, order_page, relaxed=False)
+        if sig:
+            shot(sig_page or order_page, "05_locked")
+            _trace("confirm", result="ok", signal=sig,
+                   page_url=_page_url(sig_page or order_page),
+                   elapsed_ms=_ms_since(confirm_started))
+            print(f"[lock] 已锁票成功：{sig}。请到猫眼 App 内支付（15 分钟内）。")
+            return
+
+        shot(order_page, "05_order_confirm")
+        found = _find_clickable_button(order_page, SUBMIT_ORDER_TEXTS, timeout=8.0)
+        if not found:
+            # 有些场次可能直接进支付页（无提交按钮），再确认一次。
+            _wait_networkidle(order_page, timeout=3000)
+            sig_page, sig = _scan_order_signal(context, order_page, relaxed=True)
+            if sig:
+                shot(sig_page or order_page, "05_locked")
+                _trace("confirm", result="ok", signal=sig,
+                       page_url=_page_url(sig_page or order_page),
+                       elapsed_ms=_ms_since(confirm_started))
+                print(f"[lock] 已锁票成功：{sig}。请到猫眼 App 内支付（15 分钟内）。")
+                return
+            _mark_unverified(
+                f"已点击确认选座并进入订单页（{_page_url(order_page)[:100]}），"
+                "但未找到可点击的「提交订单」按钮，未确认到订单",
+                order_page)
+
+        print(f"[lock] 订单确认页：点击「{found['text']}」...")
+        pre_submit_text = _page_text(order_page)
+        try:
+            _click_found_button(order_page, found)
+        except Exception as e:
+            _mark_unverified(
+                f"点击「{found['text']}」时出错，未确认到订单: {e!r}", order_page)
+
+        final_deadline = time.time() + 20.0
+        while time.time() < final_deadline:
+            sig_page, sig = _scan_order_signal(context, order_page, relaxed=True)
+            if sig:
+                shot(sig_page or order_page, "05_locked")
+                _trace("confirm", result="ok", signal=sig,
+                       page_url=_page_url(sig_page or order_page),
+                       elapsed_ms=_ms_since(confirm_started))
+                print(f"[lock] 已锁票成功：{sig}。请到猫眼 App 内支付（15 分钟内）。")
+                return
+            rej = _detect_seat_rejection(order_page, pre_submit_text)
+            if rej:
+                print(f"[lock] 提交订单页提示座位不可售（{rej}），准备换下一批")
+                raise SeatsTakenError(f"提交订单被拒：座位已被抢/不可售（{rej}）")
+            time.sleep(0.2)
+        _mark_unverified(
+            "已点击确认选座并尝试提交订单，但未检测到订单号/支付倒计时/支付页，"
+            "未确认到订单",
+            order_page)
+    except SeatsTakenError as e:
+        _trace("confirm", result="seats_taken", reason=str(e),
+               elapsed_ms=_ms_since(confirm_started))
+        raise
+    except OrderUnverifiedError:
+        raise
+    except Exception as e:
+        msg = f"已点击确认选座，未确认到订单（后续校验异常: {e!r}）"
+        try:
+            shot(page, "05_order_unverified")
+        except Exception:
+            pass
+        _trace("confirm", result="unverified", reason=msg,
+               elapsed_ms=_ms_since(confirm_started))
+        print(f"[lock] 未确认订单：{msg}")
+        raise OrderUnverifiedError(msg) from e
 
 
 # ----------------- CLI -----------------
@@ -2519,7 +3040,12 @@ def main():
 
             # 9. dry-run 停点 or 真锁
             if args.confirm:
-                click_confirm(page)
+                try:
+                    click_confirm(page)
+                except OrderUnverifiedError:
+                    # 已在 click_confirm 内打印 `[lock] 未确认订单：...` 并截图；
+                    # 这里静默收尾，避免再被外层当成 `[ERROR] 流程异常`。
+                    pass
             else:
                 stop_before_confirm(page)
         except Exception as e:

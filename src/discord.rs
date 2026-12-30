@@ -50,6 +50,7 @@ pub fn validate_webhook(url: &str) -> Result<()> {
 pub fn build_lock_payload(n: &LockNotice<'_>) -> Value {
     let (title, color) = match n.code {
         "Ok" => ("锁票成功", 0x3f6b4f),
+        "Unverified" => ("锁票未确认", 0x9a6a22),
         "DryRun" => ("锁票完成（未提交）", 0x9a6a22),
         _ => ("锁票未成功", 0xa64535),
     };
@@ -233,6 +234,13 @@ mod tests {
         });
         assert_eq!(failure["embeds"][0]["title"], "锁票未成功");
         assert_eq!(failure["embeds"][0]["color"], 0xa64535);
+
+        let unverified = build_lock_payload(&LockNotice {
+            code: "Unverified",
+            summary: "已点击确认选座，未确认到订单",
+            ..notice
+        });
+        assert_eq!(unverified["embeds"][0]["title"], "锁票未确认");
     }
 
     #[test]
